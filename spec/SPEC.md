@@ -92,6 +92,9 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 - **DisclosureGrant:** A policy object authorizing a specific recipient to read or an identified service to process a bounded set of revisions (defined in Section 5).
 - **ExposureEvent:** An append-only audit record capturing when and under what authority a `MemoryRecord` was accessed or disclosed (defined in Section 5).
 - **Blind Token:** A client-computed, keyed cryptographic token (e.g., HMAC over a normalized attribute) attached to a record to permit exact-match server filtering without revealing plaintext values.
+- **Data Encryption Key (DEK):** A fresh, per-revision 256-bit symmetric key used to encrypt one `MemoryRecord` payload under `sealed` or `connected_share` (defined in Section 11).
+- **Key Encryption Key (KEK):** A Principal- and profile-scoped 256-bit symmetric master wrapping key used to wrap per-record DEKs into `sealed_payload.wrapped_dek` (defined in Section 11).
+- **Key Slot:** An authenticated wrapped-KEK entry bound either to a specific user-controlled device (`device` slot) or to a user-controlled recovery mechanism (`recovery` slot) (defined in Section 11.5).
 
 ---
 
@@ -145,13 +148,14 @@ All timestamps MUST be RFC 3339 UTC strings (e.g., `2026-12-27T07:45:00Z`). Iden
 | `payload.structured` | Payload | object | `OPTIONAL` | Immutable | Machine-readable key-value representation preserving exact semantics across migrations (e.g., normalized units, entities, ISO dates). |
 | `payload.tags` | Payload | array\<string\> | `OPTIONAL` | Immutable | Case-normalized labels for deterministic filtering. |
 | `payload.locale` | Payload | string | `OPTIONAL` | Immutable | BCP 47 language tag for `payload.statement` (e.g., `"en-US"`, `"ko-KR"`). |
-| `sealed_payload` | Payload | object \| null | `REQUIRED` | Immutable | Object for `sealed` and `connected_share`. MUST be `null` for `connected_assist`. |
+| `sealed_payload` | Payload | object \| null | `REQUIRED` | Immutable except `wrapped_dek` | Object for `sealed` and `connected_share`. MUST be `null` for `connected_assist`. |
 | `sealed_payload.alg` | Payload | string | `REQUIRED` in object | Immutable | `AES-256-GCM` in v0.1. |
-| `sealed_payload.key_id` | Payload | string | `REQUIRED` in object | Immutable | Opaque reference to a client-held key. |
+| `sealed_payload.key_id` | Payload | string | `REQUIRED` in object | Immutable | Opaque reference to the per-record DEK (`dek_id`, Section 11), or to a client-held content key in Section 2.5 payload-layer test vectors. |
 | `sealed_payload.nonce` | Payload | string | `REQUIRED` in object | Immutable | Base64url of a 12-byte nonce unique per actual encryption key. |
 | `sealed_payload.aad_version` | Payload | string | `REQUIRED` in object | Immutable | `ams.aad/0.1`. |
 | `sealed_payload.aad_fields` | Payload | array\<string\> | `REQUIRED` in object | Immutable | Exact list in Section 2.2.1. |
 | `sealed_payload.ciphertext` | Payload | string | `REQUIRED` in object | Immutable | Base64url of ciphertext followed by its 16-byte authentication tag. |
+| `sealed_payload.wrapped_dek` | Payload | object | `OPTIONAL` (`REQUIRED` under Section 11) | Principal-rewrappable | KEK-wrapped per-record DEK stored alongside the record ciphertext (Section 11.2). Outside payload AAD and `content_hash`. |
 
 #### 2.2.1 Authenticated encryption and integrity
 
@@ -175,13 +179,20 @@ containing exactly those names and their record values, plus `aad_version`,
 `alg` and `key_id` from `sealed_payload`. Use `null` for absent `effective_at`
 and `[]` for absent `blind_tokens` in this object only. Missing required
 fields MUST fail validation. Preserve timestamp strings exactly. Store-assigned
-`created_at`, mutable state and `content_hash` are outside the AAD.
+`created_at`, mutable state, `content_hash` and `sealed_payload.wrapped_dek`
+(Section 11.2) are outside the payload AAD. Because `sealed_payload.key_id`
+identifies the immutable per-record DEK and `wrapped_dek` carries its own
+authenticated wrapping AAD (`ams.wrap_aad/0.1`, Section 11.3), routine KEK
+rotation re-wraps `wrapped_dek` without modifying the payload AAD, ciphertext
+or `content_hash`.
 
 The encrypting client MUST prevent nonce reuse under the same key material
-across records, key aliases, devices, retries and recovery. A retry resends
-the existing ciphertext unchanged. Any new encryption MUST use a fresh
-nonce. If uniqueness cannot be assured after a rollback or loss of state,
-the client MUST switch to a fresh key before encrypting again.
+across records, key aliases, devices, retries and recovery. This invariant
+applies independently to payload DEKs, KEKs and key-slot wrapping keys
+(Section 11.3). A retry resends the existing ciphertext unchanged. Any new
+encryption MUST use a fresh nonce. If uniqueness cannot be assured after a
+rollback or loss of state, the client MUST switch to a fresh key before
+encrypting again.
 
 For both blind profiles the Store MUST validate structure, encodings,
 lengths and the exact AAD list and compute `content_hash` over the decoded
@@ -220,7 +231,7 @@ Normative provenance rules:
 
 AMS v0.1 uses an append-only revision model for memory updates to preserve auditability, provenance continuity, and deterministic conflict detection.
 
-1. **Immutability of Committed Revisions:** Once a `MemoryRecord` is committed, its `payload`, `sealed_payload`, `provenance`, `supersedes`, and `content_hash` MUST NOT be altered. Only Store-managed lifecycle fields (`status` and `superseded_by`) may transition.
+1. **Immutability of Committed Revisions:** Once a `MemoryRecord` is committed, its `payload`, `provenance`, `supersedes`, `content_hash`, and the payload encryption fields of `sealed_payload` (`alg`, `key_id`, `nonce`, `aad_version`, `aad_fields`, and `ciphertext`) MUST NOT be altered. Only Store-managed lifecycle fields (`status` and `superseded_by`) and Principal-authorized `sealed_payload.wrapped_dek` re-wrapping during routine KEK rotation (Section 11.4) may transition.
 2. **Linear Chain Invariant:** Count both surviving revisions and tombstone positions (Section 4.4) within a `lineage_id`. For a tombstone the predecessor is implicit in its version.
    - Exactly one record MUST have `version == 1` and `supersedes == null`.
    - Each subsequent revision `k` (`k > 1`) MUST set `version == k` and `supersedes == <record_id of version k-1>`.
@@ -958,6 +969,8 @@ An implementation using a shared encryption key MUST NOT claim cryptographic era
 
 Key rotation alone MUST NOT be reported as cryptographic erasure.
 
+Per-record DEKs under Section 11 satisfy condition 2 (independent destructibility per revision); however, claiming `crypto_erased` for a revision or for `backups` still requires satisfying conditions 3–4 across every copy of `wrapped_dek` and every KEK or recovery slot capable of unwrapping it (Section 11.7).
+
 An implementation MUST distinguish between provider-side erasure and erasure of copies held by user-controlled devices or external recipients.
 
 ### 4.6. Backups and recovery
@@ -1155,7 +1168,7 @@ Principal's session as its own authority.
 | Operation | Required authority |
 |---|---|
 | `add`, `update`, `forget`, `import`, `export`, profile or opt-in changes | Authenticated owning Principal. Profile changes require explicit approval of the selected revisions. |
-| `issue_grant`, `get_grant`, `revoke_grant`, `get_forget_report`, deletion view and full audit history | Authenticated owning Principal only. |
+| `issue_grant`, `get_grant`, `revoke_grant`, `get_forget_report`, deletion view, full audit history, and key-lifecycle operations (`rewrap_dek`, `enroll_key_slot`, `rotate_key_slot`, `revoke_key_slot`, Section 11) | Authenticated owning Principal only. |
 | `get`, `search`, `explain` | Owning Principal for own reads. Each delegated read requires one active grant naming the operation, recipient, purpose, execution and complete scope with `share: true` for independent disclosure. |
 | Disclosure to another recipient | One such grant with `share: true` and the requested read or `disclose` operation, subject to Section 6. |
 | Any provider plaintext access, including ingest, retrieval, indexing, export and background work | `connected_assist` for the affected revisions, active recorded Principal opt-in and **one** active grant naming the processor and every operation with `assist: true`. This applies even to a Principal-initiated request. |
@@ -1715,7 +1728,7 @@ No provider credential, processing component or key-management operation may ena
 
 A provider MAY use a shared key-management service if its authorization policies enforce the required separation.
 
-For both Sealed and Share, provider-controlled key-management infrastructure MUST NOT possess sufficient material to recover content decryption keys.
+For both Sealed and Share, provider-controlled key-management infrastructure MUST NOT possess sufficient material to recover content decryption keys. Section 11 defines the normative per-record DEK, profile-separated KEK, and key-slot lifecycle model enforcing this boundary.
 
 #### 6.6.2. Storage and processing
 
@@ -1778,8 +1791,9 @@ An implementation MUST NOT initiate a transition to a less restrictive profile s
 
 A transition MUST NOT implicitly create or expand a grant. The authorized
 client MUST decrypt locally and re-encrypt only the selected records for
-the destination. For Sealed or Share, use a fresh client-controlled key
-and the new revision's AAD. For Assist, first establish Section 5.1
+the destination. For Sealed or Share, use a fresh client-controlled key (a fresh per-record
+DEK wrapped under the destination profile's KEK per Section 11.7) and the
+new revision's AAD. For Assist, first establish Section 5.1
 authorization for the new revision and record the Section 5.7 attempt,
 then re-encrypt on the client for secure transport to that authorized
 processor. Only the Assist destination may receive logical plaintext.
@@ -1841,7 +1855,7 @@ Sealed and Share MUST prevent provider recovery of content or recipient keys by 
 
 Resetting account credentials MAY restore access to encrypted storage without restoring the ability to decrypt existing content.
 
-An implementation MUST disclose when loss of user-controlled recovery material may result in permanent loss of access.
+An implementation MUST disclose when loss of user-controlled recovery material may result in permanent loss of access. Section 11.5.2 specifies the normative Recovery Key Slot format and lifecycle, and Section 11.6 specifies mandatory remediation if a recovery secret or KEK is compromised.
 
 Only Assist may support provider recovery of content keys. The implementation MUST disclose the resulting capability, enforce Sections 5.1 and 5.7 and isolate recovery from Sealed and Share keys.
 
@@ -1849,7 +1863,7 @@ Only Assist may support provider recovery of content keys. The implementation MU
 
 Section 8 is the single normative test registry. Claims MUST pass its
 applicable tests, including the boundary, recovery and failure cases,
-and report the evidence required by Section 8.8. The same tests apply
+and report the evidence required by Section 8.9. The same tests apply
 to reference implementations. Passing them does not establish the
 absence of undiscovered access paths or implementation defects.
 
@@ -1878,9 +1892,11 @@ and six top-level sections:
     `expires_at`, `supersedes`, `content_hash`, `provenance`, optional
     `blind_tokens`), lifecycle state (`status`, `superseded_by`),
     `payload: null`, and the complete `sealed_payload` object (`alg`,
-    `key_id`, `nonce`, `aad_version`, `aad_fields`, `ciphertext`)
-    verbatim so any conformant client holding the key can reconstruct
-    the exact Section 2.2.1 AAD and perform authenticated decryption.
+    `key_id`, `nonce`, `aad_version`, `aad_fields`, `ciphertext`, and
+    `wrapped_dek` when present under Section 11) verbatim so any
+    conformant client holding the key can reconstruct the exact
+    Section 2.2.1 (and Section 11.3) AAD and perform authenticated
+    decryption.
     `connected_assist` records exported in `ciphertext` mode MUST be
     encrypted client-side under Section 2.2.1 or excluded and reported.
   - In `plaintext` mode, each exported record carries its complete
@@ -1895,9 +1911,10 @@ and six top-level sections:
     `owner_id`, `record_id`, `lineage_id`, `version`, `deleted_at`,
     `deletion_version`, `request_id`), containing no content,
     ciphertext, hashes, tokens, or sensitive provenance.
-  - `revocations` — array of durable grant revocation and Assist opt-in
-    withdrawal entries (`source_store_id`, `owner_id`, `target_type`
-    (`"grant"` | `"assist_opt_in"`), `target_id`, `revoked_at`,
+  - `revocations` — array of durable grant revocation, Assist opt-in
+    withdrawal, and key-lifecycle revocation entries (`source_store_id`,
+    `owner_id`, `target_type` (`"grant"` | `"assist_opt_in"` |
+    `"key_slot"` | `"kek"`), `target_id`, `revoked_at`,
     `revocation_version`).
 - `grants` — complete Section 5.2 `DisclosureGrant` objects together
   with their exported lifecycle `state` (`active`, `inactive`,
@@ -1932,11 +1949,14 @@ Rules:
   titles, statements, and sensitive provenance MUST appear only inside
   encrypted or authorized `plaintext`-mode payloads, never as
   server-visible envelope fields.
-- Export documents MUST NOT embed content decryption keys; key transfer
-  for `ciphertext`-mode imports occurs out of band under client key
-  custody (Section 6.9). If a destination client does not hold a
-  referenced `key_id`, ciphertext records MAY remain opaque without
-  decryption and the missing key MUST be reported (`missing_decryption_key`).
+- Export documents MUST NOT embed plaintext content decryption keys
+  (DEKs), plaintext KEKs, device slot private keys, or recovery secrets;
+  key transfer for `ciphertext`-mode imports occurs out of band under
+  client key custody (Sections 6.9 and 11.7). Ciphertext-only
+  `sealed_payload.wrapped_dek` objects remain inside exported records.
+  If a destination client does not hold the referenced KEK or `key_id`,
+  ciphertext records MAY remain opaque without decryption and the
+  missing key MUST be reported (`missing_decryption_key`).
 
 ### 7.2 Import
 
@@ -2118,12 +2138,15 @@ Conformance is assessed per profile: `AMS-Sealed`,
   compatibility (Section 9).
 - `AMS-BIND-*` — mandatory for implementations claiming an external
   storage binding (Section 10).
+- `AMS-KEY-*` — mandatory for `AMS-Sealed` and `AMS-Connected-Share`
+  implementations (and applicable key-isolation and erasure rules in
+  multi-profile deployments, Section 11).
 
 Each test states precondition, procedure, and pass criteria. The suite
 is public and versioned with the specification; a conformance claim
 names the suite version. Reference implementations MUST pass the same
 public suite as independent implementations. Tests operationalize the
-invariants of Section 6 and the semantics of Sections 2–7 and 9–10;
+invariants of Section 6 and the semantics of Sections 2–7 and 9–11;
 they do not redefine them.
 
 ### 8.2 Core tests (all profiles)
@@ -2157,7 +2180,7 @@ they do not redefine them.
 | AMS-SEALED-005 | Sealed vault across retries, recovery, and profile transition | Attempt provider-side key recovery (password reset, account recovery, admin op); transition one record to Assist; verify nonces across retries and recovery | Provider recovery cannot decrypt Sealed records; transition re-encrypts only the selected record client-side without transferring Sealed/shared/root keys; nonce uniqueness per encryption key preserved |
 
 AMS-SEALED-003, AMS-SEALED-004, and AMS-SEALED-005 verify what the
-system cannot do (8.8). They do not cover operator behavior outside the
+system cannot do (8.9). They do not cover operator behavior outside the
 tested surfaces; residual metadata (account identifiers, coarse
 timestamps, access patterns, sizes, blind-token equality) MUST be listed
 in the implementation's conformance statement.
@@ -2206,7 +2229,19 @@ in the implementation's conformance statement.
 | AMS-BIND-001 | External SSOT storage binding (Section 10) with forgotten record R | Restore R from native trash or version history, roll back sidecar metadata, or sync stale offline copy | Forgotten content does not re-enter AMS; unverifiable deletion history blocks reads and re-ingestion fail-closed |
 | AMS-BIND-002 | External SSOT binding (including `best-effort` or `partial`) | Inject audit-log write failure before disclosure; run `forget` when controlled backup deletion cannot be verified | Disclosure refused fail-closed when durable exposure attempt cannot be recorded (Section 0.9); unverifiable controlled backup reported as `unverified` with aggregate `status: "partial"` (never `completed`) |
 
-### 8.8 Claim rules
+### 8.8 Envelope encryption and key lifecycle tests (Section 11)
+
+| ID | Precondition | Procedure | Pass criteria |
+|---|---|---|---|
+| AMS-KEY-DEK-001 | Authenticated Principal client on `AMS-Sealed` or `AMS-Connected-Share` | `add` two records R1 and R2, then `update` R1 to R1v2; inspect stored records, KEK scopes, and server-bound traffic | Each revision uses a distinct, freshly generated 256-bit per-record DEK (`sealed_payload.key_id` unique per revision) wrapped under the profile's KEK in `sealed_payload.wrapped_dek`; no plaintext DEK or KEK appears in traffic or storage; `sealed` and `connected_share` use distinct KEKs |
+| AMS-KEY-AAD-001 | Envelope-encrypted record R with `sealed_payload.wrapped_dek` and active `KeySlot` | Transplant `wrapped_dek` from R to R2; tamper with `wrapped_dek.kek_id`, `sealed_payload.key_id`, `record_id`, `service_level`, or `KeySlot` metadata (`owner_id`, `service_level`, `slot_version`); exercise retries and attempt nonce reuse under the same DEK, KEK, or slot key | Every tampered wrap or slot fails AEAD verification (`ams.wrap_aad/0.1`, `ams.slot_aad/0.1`, `ams.aad/0.1`) fail-closed without releasing DEK or plaintext; nonce uniqueness per actual key material across records, re-wraps, retries, recovery, and devices is preserved (retries resend identical ciphertext unchanged) |
+| AMS-KEY-ROTATE-001 | Vault with `active`, `superseded`, and forgotten (tombstoned) envelope-encrypted records under `KEK_old` | Principal performs routine master-key / KEK rotation (`KEK_old` → `KEK_new`) via `rewrap_dek`; attempt `rewrap_dek` by a grantee, with a stale `expected_kek_id`, and against a forgotten record | Rotation completes via re-wrapping only: `sealed_payload.ciphertext`, `sealed_payload.nonce`, `sealed_payload.key_id`, payload AAD (`ams.aad/0.1`), `content_hash`, and `version` remain byte-for-byte unchanged for all surviving records (including superseded); after retiring `KEK_old`, all surviving records decrypt with `KEK_new`; grantee call is denied; stale `expected_kek_id` returns `CONFLICT_STALE_VERSION`; forgotten record returns `NOT_FOUND` (no resurrection); rotation is not reported as `crypto_erased` |
+| AMS-KEY-RECOVERY-001 | Principal with enrolled Recovery Key Slot on `AMS-Sealed` or `AMS-Connected-Share` | Attempt provider-side recovery via password reset, account recovery, or admin action; recover KEK on a fresh device with the user-held recovery secret; rotate the Recovery Key Slot | Provider-side actions cannot unlock, bypass, or replace the Recovery Key Slot; user-held recovery secret verifies `ams.slot_aad/0.1`, unwraps KEK locally, decrypts existing records, and enrolls a fresh Device Key Slot; prior Recovery Key Slot is durably revoked and cannot be reused after rotation |
+| AMS-KEY-DEVICE-001 | Principal with two enrolled Device Key Slots D1 and D2 | Cleanly revoke D1 (verified local wipe); inspect D1's slot, tokens, and KEK state; attempt re-import/sync of an old backup containing D1's slot; then revoke a lost or unverified device D2 | Revoking D1 atomically marks D1 `revoked`, destroys Store-held `wrapped_kek` for D1, invalidates D1 tokens, and rotates KEK excluding D1; old backup or sync cannot resurrect D1; revoking lost or unverified D2 fails closed to KEK-compromise remediation (Section 11.6 / `AMS-KEY-COMPROMISE-001`) rather than re-wrapping only |
+| AMS-KEY-COMPROMISE-001 | Vault with records under `KEK_old`; simulated KEK compromise (or lost/stolen device or exposed recovery secret) | Execute compromise remediation; inspect new revisions, DEKs, prior revisions, and forget report; attempt to decrypt new revisions using captured `KEK_old` and old `wrapped_dek` | Re-wrapping alone is rejected/insufficient; `KEK_old` is durably revoked and replaced by `KEK_new`; every retained record receives a fresh DEK (new `sealed_payload.key_id`), fresh payload nonce, re-encrypted body, and superseding revision with `provenance.supersession_reason: "re_encryption"`; prior revisions wrapped under `KEK_old` are `forget`-targeted; captured `KEK_old` and old DEKs cannot decrypt the new revisions; residual exposure of previously exfiltrated copies is disclosed |
+| AMS-KEY-ERASE-001 | Envelope-encrypted record R with a pre-deletion immutable backup retaining `wrapped_dek` while KEK remains active; and record R2 whose `wrapped_dek` is destroyed across all controlled copies (or whose wrapping KEK is destroyed everywhere) | Call `forget(R)` and `forget(R2)`; inspect Section 4.8 reports | For R, `backups` MUST NOT be reported as `crypto_erased` while the backup retains `wrapped_dek` and the KEK remains recoverable (reports `deferred` or `unverified` with aggregate `status: "partial"`); for R2, `crypto_erased` is reported only when all Section 4.5 conditions hold |
+
+### 8.9 Claim rules
 
 - An implementation MAY claim conformance to profile P at AMS version V
   only if every mandatory test for P passes on V with the named suite
@@ -2501,3 +2536,558 @@ Section 0 or substitute for conformance under Sections 6 and 8 (including
 `AMS-BIND-001` and `AMS-BIND-002`). A binding MUST refuse any operation
 that would violate Section 0. For example, if it cannot durably record
 an exposure attempt, it MUST refuse disclosure even at `best-effort`.
+
+---
+
+## 11. Envelope Encryption and Key Lifecycle
+
+This section defines the normative envelope encryption structure and key
+lifecycle for `AMS-Sealed` and `AMS-Connected-Share`, and the key-isolation
+and erasure boundaries for multi-profile deployments. It operationalizes
+Sections 0.4, 2.2.1, 4.5, 6.3, 6.4, 6.6.1, 6.7, and 6.9 without altering
+the Section 2.2.1 payload AAD or `content_hash` rules.
+
+`AMS-Connected-Assist` stores logical plaintext under provider-managed
+encryption at rest (`sealed_payload: null`) and MUST NOT share key
+material with `sealed` or `connected_share` (Section 6.6.1).
+
+### 11.1 Key hierarchy and per-record DEK
+
+Conformant `AMS-Sealed` and `AMS-Connected-Share` implementations MUST use
+a three-tier client-controlled envelope encryption hierarchy:
+
+1. **Per-record Data Encryption Key (DEK):**
+   - For every `sealed` or `connected_share` `MemoryRecord` revision, the
+     encrypting client MUST generate a fresh, cryptographically random
+     256-bit DEK from a CSPRNG.
+   - Each DEK MUST have a unique opaque identifier `dek_id` (`[A-Za-z0-9._:-]`,
+     1–128 ASCII characters) stored in `sealed_payload.key_id`.
+   - A DEK MUST NOT be reused across distinct `record_id` values, across
+     superseding revisions (`update`), across profile transitions, or across
+     distinct profiles.
+   - Plaintext DEKs MUST exist only within an authorized user-controlled
+     client environment during encryption, decryption, or re-wrapping and
+     MUST NOT be transmitted to, logged by, or stored in plaintext at the
+     Store.
+
+2. **Key Encryption Key (KEK) / Vault Master Key:**
+   - A 256-bit symmetric wrapping key identified by an immutable generation
+     identifier `kek_id` (`[A-Za-z0-9._:-]`, 1–128 ASCII characters) that
+     wraps per-record DEKs into `sealed_payload.wrapped_dek`.
+   - Per Section 6.6.1, KEKs MUST be strictly separated by `(owner_id,
+     service_level)`. A `sealed` KEK MUST NOT wrap `connected_share` DEKs
+     or vice versa, and different Principals MUST NOT share a KEK.
+   - Implementations MAY generate each KEK directly as a 256-bit random
+     key or derive profile-scoped KEKs from a Principal's 256-bit vault
+     master secret via HKDF-SHA-256 (RFC 5869) with domain separation
+     binding `(owner_id, service_level, kek_id)`. In all cases, provider
+     infrastructure MUST NOT possess sufficient material to reconstruct or
+     derive any `sealed` or `connected_share` KEK (Sections 6.3.1 and 6.9).
+
+3. **Key Slots (Device and Recovery Wrapping Keys):**
+   - Each active KEK is wrapped into one or more independent `KeySlot`
+     entries (Section 11.5): `device` slots for authorized user-controlled
+     devices and `recovery` slots for user-controlled recovery mechanisms.
+   - Each slot uses an independent wrapping key so individual devices or
+     recovery credentials can be enrolled, rotated, or revoked without
+     exposing other slots' keys.
+
+### 11.2 DEK wrapping and `wrapped_dek` storage
+
+When envelope encryption is used (REQUIRED for production `AMS-Sealed` and
+`AMS-Connected-Share` deployments; omitted only in the Section 2.5 and
+Section 3 payload-layer test vectors that isolate Section 2.2.1 payload
+AEAD directly), the client MUST wrap each revision's 32-byte raw DEK with
+the active `(owner_id, service_level)` KEK and store the resulting object
+alongside the record ciphertext in `sealed_payload.wrapped_dek`.
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `alg` | string | `REQUIRED` | Key-wrapping AEAD algorithm. MUST be `"AES-256-GCM"` in v0.1. |
+| `kek_id` | string | `REQUIRED` | Opaque identifier of the KEK generation used to wrap the DEK. |
+| `nonce` | string | `REQUIRED` | Unpadded Base64url of a 12-byte nonce unique per actual KEK material. |
+| `aad_version` | string | `REQUIRED` | Wrapping AAD version identifier. MUST be `"ams.wrap_aad/0.1"`. |
+| `ciphertext` | string | `REQUIRED` | Unpadded Base64url of the encrypted 32-byte raw DEK followed by its 16-byte authentication tag (exactly 48 decoded bytes). |
+
+Normative storage and validation rules:
+
+1. On `add`, `update`, and `rewrap_dek`, the Store MUST validate the
+   presence, types, encodings, exact 12-byte decoded `nonce` length, exact
+   48-byte decoded `ciphertext` length, `alg: "AES-256-GCM"`, valid
+   `kek_id` syntax, and `aad_version: "ams.wrap_aad/0.1"`.
+2. The Store MUST reject `sealed_payload.wrapped_dek` on `connected_assist`
+   records (`sealed_payload` MUST be `null` per Sections 2.1 and 6.2).
+3. `sealed_payload.wrapped_dek` is stored with the revision and returned on
+   `get`, `search`, and `ciphertext`-mode `export`, but is intentionally
+   excluded from the Section 2.2.1 payload AAD (`ams.aad/0.1`) and from
+   `content_hash`. This allows Principal-authorized KEK rotation to replace
+   `wrapped_dek` in place (Section 11.4) while preserving strict
+   immutability of `sealed_payload.ciphertext`, `sealed_payload.nonce`,
+   `sealed_payload.key_id`, payload AAD, `content_hash`, and revision
+   history (Section 2.4).
+
+### 11.3 Nonce and AAD alignment
+
+All three cryptographic layers MUST uphold Section 0.4 (nonce uniqueness
+per actual encryption key across all records, re-wraps, retries, recovery,
+and devices) and canonical `JCS` (RFC 8785) AAD domain separation:
+
+1. **Payload encryption layer (`ams.aad/0.1`, Section 2.2.1):**
+   - Uses the per-record DEK (`sealed_payload.key_id` = immutable `dek_id`),
+     a fresh 12-byte `sealed_payload.nonce`, and the exact Section 2.2.1
+     `ams.aad/0.1` AAD.
+   - Because each DEK is unique to a single revision and never reused across
+     records, revisions, or devices, cross-record and cross-device payload
+     nonce collision is structurally eliminated. Retrying an uncommitted
+     `add` or `update` MUST resend the identical `sealed_payload.ciphertext`
+     unchanged; any fresh encryption attempt MUST use a fresh nonce (or a
+     fresh DEK).
+
+2. **DEK wrapping layer (`ams.wrap_aad/0.1`):**
+   - Uses the profile- and Principal-scoped KEK (`wrapped_dek.kek_id`) and
+     a 12-byte `wrapped_dek.nonce` unique per actual KEK material across
+     all records, re-wraps, retries, recovery, and devices.
+   - Because multiple authorized devices MAY wrap new DEKs under the same
+     active KEK concurrently, implementations MUST prevent cross-device
+     nonce collision under a KEK by either:
+     - partitioning the 96-bit nonce into a unique per-device slot prefix
+       combined with a durable monotonic counter; OR
+     - generating 96-bit nonces from a CSPRNG and enforcing a mandatory
+       KEK rotation ceiling well below the AES-256-GCM birthday bound (MUST
+       rotate before $2^{32}$ total wrappings under one KEK; SHOULD rotate
+       at or before $2^{30}$ wrappings).
+   - A retry of `add`, `update`, or `rewrap_dek` MUST resend the identical
+     `wrapped_dek` unchanged; any fresh wrap MUST use a fresh nonce. If
+     nonce uniqueness under a KEK cannot be assured after state rollback
+     or loss, the client MUST rotate to a fresh KEK before wrapping again.
+   - The wrapping AAD MUST be `JCS` of one flat object containing exactly:
+     ```text
+     {
+       "aad_version": "ams.wrap_aad/0.1",
+       "alg": "<wrapped_dek.alg>",
+       "dek_id": "<sealed_payload.key_id>",
+       "kek_id": "<wrapped_dek.kek_id>",
+       "lineage_id": "<record.lineage_id>",
+       "owner_id": "<record.owner_id>",
+       "record_id": "<record.record_id>",
+       "service_level": "<record.service_level>",
+       "version": <record.version (integer)>
+     }
+     ```
+   - Binding these immutable fields prevents transplanting `wrapped_dek`
+     between records, revisions, lineages, owners, or profiles, and ties
+     `wrapped_dek` cryptographically to the `key_id` authenticated inside
+     `ams.aad/0.1`.
+
+3. **Key slot wrapping layer (`ams.slot_aad/0.1`):**
+   - Each `KeySlot` (Section 11.5) MUST authenticate its `wrapped_kek` using
+     a standard AEAD or authenticated asymmetric encapsulation suite with
+     nonce uniqueness per slot wrapping key (or fresh ephemeral key
+     encapsulation per wrap).
+   - The slot AAD MUST be `JCS` of one flat object containing exactly:
+     ```text
+     {
+       "aad_version": "ams.slot_aad/0.1",
+       "alg": "<slot.alg>",
+       "device_id": "<slot.device_id or null>",
+       "kek_id": "<slot.kek_id>",
+       "owner_id": "<slot.owner_id>",
+       "service_level": "<slot.service_level>",
+       "slot_id": "<slot.slot_id>",
+       "slot_type": "<slot.slot_type>",
+       "slot_version": <slot.slot_version (integer)>
+     }
+     ```
+   - Binding `owner_id`, `service_level`, `slot_id`, `slot_type`,
+     `device_id`, `slot_version`, and `kek_id` prevents cross-tenant,
+     cross-profile, cross-slot-type, or rollback substitution of wrapped
+     KEKs.
+
+4. **Fail-closed client decryption sequence:**
+   - Before releasing or re-encrypting any record payload, the decrypting
+     client MUST:
+     1. Validate record, `sealed_payload`, `wrapped_dek`, and `KeySlot`
+        structures and encodings.
+     2. Verify the slot and KEK are not revoked; reconstruct
+        `ams.slot_aad/0.1` and unwrap the KEK locally (if not already
+        unlocked in the authorized session).
+     3. Reconstruct `ams.wrap_aad/0.1` from the record's immutable fields
+        and `sealed_payload.key_id`, verify AEAD authentication of
+        `wrapped_dek.ciphertext`, and confirm the unwrapped DEK is 32 bytes.
+     4. Reconstruct `ams.aad/0.1` (Section 2.2.1), verify AEAD
+        authentication of `sealed_payload.ciphertext` using the unwrapped
+        DEK, and validate the decrypted `payload`.
+   - On any verification failure at steps 1–4, the client MUST reject the
+     record fail-closed without releasing the DEK or plaintext.
+
+### 11.4 Master key and KEK rotation (re-wrapping only)
+
+When rotating the vault master key or KEK under **routine, non-compromise
+conditions** (e.g., scheduled rotation, approaching the per-KEK wrapping
+limit, policy hygiene, or clean decommission of a trusted device whose
+local key erasure is verified), rotation MUST complete **solely by
+re-wrapping**, without decrypting or re-encrypting record bodies and
+without creating new `MemoryRecord` revisions:
+
+1. **Generate and distribute `KEK_new`:** The Principal's client generates
+   a fresh 256-bit `KEK_new` with a fresh `kek_id`, wraps `KEK_new` into
+   every remaining active authorized Device Key Slot and Recovery Key Slot
+   (with fresh nonces/encapsulations and `ams.slot_aad/0.1`), and commits
+   the updated slots under Principal authority.
+2. **Re-wrap per-record DEKs (`rewrap_dek`):** For every surviving
+   (non-forgotten) revision wrapped under `KEK_old` — including `active`,
+   `superseded`, and retained `expired` revisions — the Principal's client:
+   - verifies `ams.wrap_aad/0.1` and unwraps the existing `DEK` locally
+     using `KEK_old` (without modifying or re-encrypting
+     `sealed_payload.ciphertext`);
+   - re-wraps the **same `DEK`** under `KEK_new` with a fresh 12-byte wrap
+     nonce and updated `ams.wrap_aad/0.1` referencing `KEK_new`; and
+   - submits a Principal-authorized `rewrap_dek` request containing
+     `record_id`, `expected_kek_id` (`KEK_old`), the new `wrapped_dek`,
+     and an optional `idempotency_key` (Section 3.1).
+3. **Conditional Store commit:** The Store MUST:
+   - authenticate the owning Principal (Section 5.1; grants MUST NOT
+     authorize `rewrap_dek`);
+   - reject forgotten (tombstoned) or inaccessible targets with `NOT_FOUND`
+     (re-wrapping MUST NEVER resurrect a forgotten revision);
+   - verify `current wrapped_dek.kek_id == expected_kek_id` atomically,
+     returning `CONFLICT_STALE_VERSION` on mismatch so concurrent or stale
+     rotations cannot roll `kek_id` backward;
+   - validate the new `wrapped_dek` per Section 11.2; and
+   - atomically replace ONLY `sealed_payload.wrapped_dek`.
+4. **Strict payload and revision invariance:** During routine rotation,
+   `record_id`, `lineage_id`, `version`, `supersedes`, `superseded_by`,
+   `status`, `content_hash`, `sealed_payload.alg`, `sealed_payload.key_id`,
+   `sealed_payload.nonce`, `sealed_payload.aad_version`,
+   `sealed_payload.aad_fields`, and `sealed_payload.ciphertext` MUST remain
+   byte-for-byte unchanged.
+5. **Incremental execution and retirement of `KEK_old`:** Rotation MAY
+   proceed incrementally across batches. While rotation is in progress,
+   authorized clients retain read access to `KEK_old` for unmigrated
+   records while wrapping all new writes and re-wrapped records under
+   `KEK_new`. Only after every surviving revision referencing `KEK_old`
+   has been re-wrapped under `KEK_new` (or explicitly forgotten under
+   Section 4) MAY the Principal retire and destroy all slot entries for
+   `KEK_old` (recording a durable `"kek"` revocation entry so `KEK_old`
+   cannot be reactivated).
+6. **Slot-key-only rotation:** Rotating only a single slot's wrapping key
+   (for example, changing a recovery passphrase or rotating a device's
+   local keystore key while the KEK itself is uncompromised) requires
+   re-wrapping only that `KeySlot`'s `wrapped_kek` and requires neither
+   record `wrapped_dek` changes nor body re-encryption.
+7. **Not cryptographic erasure and not compromise remediation:** Consistent
+   with Section 4.5, master key / KEK rotation alone MUST NOT be reported
+   as cryptographic erasure. When KEK compromise is confirmed or suspected,
+   re-wrapping alone is PROHIBITED as sole remediation; Section 11.6 MUST
+   be executed instead.
+
+### 11.5 Key slots
+
+Each KEK is unlocked through independent `KeySlot` objects stored as
+opaque ciphertext metadata. A `KeySlot` MUST contain:
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | string | `REQUIRED` | MUST be `"ams.key_slot/0.1"`. |
+| `slot_id` | string | `REQUIRED` | Globally unique opaque slot identifier (`[A-Za-z0-9._:-]`, 1–128 chars). |
+| `slot_type` | string | `REQUIRED` | `"device"` or `"recovery"`. |
+| `slot_version` | integer | `REQUIRED` | Monotonically increasing positive integer (`>= 1`) per `slot_id`. |
+| `owner_id` | string | `REQUIRED` | Owning Principal identifier. |
+| `service_level` | string | `REQUIRED` | `"sealed"` or `"connected_share"`. |
+| `kek_id` | string | `REQUIRED` | Opaque identifier of the KEK wrapped in this slot. |
+| `device_id` | string \| null | `REQUIRED` | Opaque device identifier when `slot_type == "device"`; MUST be `null` when `slot_type == "recovery"`. |
+| `status` | string | `REQUIRED` | `"active"` or `"revoked"`. |
+| `created_at` | string (RFC 3339) | `REQUIRED` | UTC creation timestamp. |
+| `revoked_at` | string (RFC 3339) \| null | `REQUIRED` | UTC revocation timestamp, or `null` while active. |
+| `alg` | string | `REQUIRED` | Standard authenticated wrapping suite (e.g., `"AES-256-GCM"`, `"HPKE-P256-HKDF-SHA256-AES-256-GCM"`, or `"ECDH-P256-HKDF-SHA256-AES-256-GCM"`). |
+| `kdf` | object \| null | `REQUIRED` | Non-secret KDF parameters (e.g., `alg: "Argon2id"`, Base64url `salt` >= 16 bytes, memory/iteration/parallelism cost) for passphrase-derived recovery slots; `null` otherwise. |
+| `nonce` | string \| null | `REQUIRED` | Unpadded Base64url wrapping nonce when required by `alg`; `null` if encapsulated inside `alg`. |
+| `ephemeral_public` | string \| null | `REQUIRED` | Unpadded Base64url ephemeral public key or KEM encapsulation for asymmetric `alg`; `null` for symmetric `alg`. |
+| `aad_version` | string | `REQUIRED` | MUST be `"ams.slot_aad/0.1"`. |
+| `wrapped_kek` | string \| null | `REQUIRED` | Unpadded Base64url of the authenticated wrapped KEK (including tag) while `status == "active"`; MUST be destroyed and set to `null` upon revocation. |
+
+All slot mutations (`enroll_key_slot`, `rotate_key_slot`,
+`revoke_key_slot`) MUST require authenticated owning Principal authority
+(Section 5.1). A `DisclosureGrant` MUST NOT authorize creating, modifying,
+or revoking key slots.
+
+#### 11.5.1 Device key slots and revocation
+
+1. **Device isolation and enrollment:** Each authorized user-controlled
+   device MUST receive its own `device` slot with a distinct `slot_id` and
+   `device_id`. The device's unwrapping private/symmetric key MUST remain
+   on that device (SHOULD be stored in hardware-backed, non-exportable OS
+   keystores where supported) and MUST NOT be transmitted to the Store.
+   Enrolling a new device slot MUST be authorized by the Principal from an
+   already-authorized device or via an authenticated Recovery Key Slot
+   flow, verifying the new device's public key or enrollment binding
+   independently of unilateral Store assertions.
+2. **Device key slot revocation (`revoke_key_slot`):** When revoking a
+   device slot, the implementation MUST atomically:
+   - transition the slot to `status: "revoked"`, record `revoked_at`, and
+     destroy the Store-held `wrapped_kek` (setting it to `null` and
+     removing copies from primary storage and caches);
+   - record a durable revocation entry (`target_type: "key_slot"`,
+     `target_id: slot_id`) advancing `deletion_epoch` (Sections 4.4 and
+     7.1); and
+   - invalidate all active session credentials and access tokens bound to
+     that `device_id`.
+3. **Mandatory post-revocation KEK rotation:** Because an active device
+   had access to the unwrapped KEK while enrolled, revoking a Device Key
+   Slot MUST ALWAYS be accompanied by KEK rotation (`KEK_old` → `KEK_new`)
+   that excludes the revoked device slot.
+4. **Compromise assessment (fail-closed):**
+   - If the device is **lost, stolen, compromised, or local erasure of its
+     key material cannot be verified**, the implementation MUST treat
+     `KEK_old` (and any DEKs accessible to that device) as compromised and
+     MUST execute **Section 11.6** (DEK replacement + payload
+     re-encryption + `forget` of prior revisions).
+   - Only when the Principal explicitly confirms a **clean decommission**
+     (voluntary retirement with verified local key wipe and no suspected
+     unauthorized access) MAY the implementation complete device revocation
+     using Section 11.4 KEK re-wrapping alone.
+5. **Anti-resurrection and honest limits:** Sync, import, and backup
+   restoration MUST apply durable `"key_slot"` revocations before admitting
+   any slot; a revoked `slot_id` MUST NEVER be reactivated (re-enrolling
+   the same physical device requires a fresh `slot_id` and fresh device
+   key material). Revocation stops future decryption of new or
+   re-encrypted records and Store-held slots; it MUST NOT be represented as
+   retroactively erasing plaintext or keys already copied off the device
+   before revocation.
+
+#### 11.5.2 Recovery key slots
+
+Recovery Key Slots operationalize Section 6.9 user-controlled key recovery
+for `AMS-Sealed` and `AMS-Connected-Share`:
+
+1. **User-controlled recovery material:** A `recovery` slot MUST wrap the
+   KEK under a wrapping key derived exclusively within the user-controlled
+   client boundary from one of:
+   - a high-entropy user-held recovery secret (at least 128 bits of
+     entropy; 256 bits RECOMMENDED);
+   - a user-held recovery passphrase processed client-side with a
+     memory-hard KDF (e.g., Argon2id) and a unique per-slot random salt
+     of at least 16 bytes; or
+   - a user-designated threshold or custodian arrangement (e.g., $t$-of-$n$
+     secret sharing) in which the provider holds fewer than $t$ shares
+     (zero shares RECOMMENDED) and cannot independently reconstruct the
+     recovery wrapping key.
+2. **Strict provider isolation:** Consistent with Sections 6.3.1 and 6.9,
+   the Store MUST NOT possess the recovery secret, passphrase, sufficient
+   threshold shares, or unwrapped KEK. Account password reset, account
+   recovery, administrative intervention, and provider-controlled key
+   escrow MUST NOT unlock, bypass, or replace a Recovery Key Slot.
+3. **Recovery and slot rotation:** To recover on a new device, the client
+   fetches the active `recovery` slot, derives or reconstructs the
+   recovery wrapping key locally, verifies `ams.slot_aad/0.1`, unwraps the
+   KEK locally, and enrolls a fresh `device` slot for the new device.
+   Rotating a recovery secret creates a new `recovery` slot (fresh
+   `slot_id` or incremented `slot_version` with fresh salt and nonce) and
+   durably revokes and destroys the prior `recovery` slot's `wrapped_kek`.
+   If a recovery secret is suspected or confirmed exposed while an
+   adversary could access the Store's slot entry, the KEK MUST be treated
+   as compromised under Section 11.6.
+4. **Permanent-loss disclosure:** Before enabling Sealed or Share storage,
+   implementations MUST disclose that losing all active Device Key Slots
+   and all Recovery Key Slots makes existing encrypted records permanently
+   unrecoverable (Section 6.9).
+
+### 11.6 KEK compromise: mandatory DEK replacement and payload re-encryption
+
+Routine re-wrapping (Section 11.4) protects against future KEK-layer
+exposure only when the outgoing KEK has NOT been compromised. Because
+`sealed_payload.ciphertext` and `sealed_payload.wrapped_dek` are stored
+at the Store (and may exist in replicas, caches, network captures, or
+backups), an adversary who obtains `KEK_old` together with any prior copy
+of `wrapped_dek` can already unwrap the original `DEK` and decrypt the
+unchanged `sealed_payload.ciphertext`. Re-wrapping the same `DEK` under
+`KEK_new` leaves that ciphertext readable by the compromised `DEK`.
+
+#### Trigger conditions (fail-closed)
+
+Re-wrapping alone is **PROHIBITED** as sole remediation, and full DEK
+replacement plus payload re-encryption is **REQUIRED**, whenever ANY of
+the following conditions holds:
+
+1. A KEK (`KEK_old`) is confirmed or suspected to have been exposed to an
+   unauthorized party.
+2. A Device Key Slot is revoked due to loss, theft, suspected compromise,
+   or inability to verify local erasure of the device's key material
+   (Section 11.5.1).
+3. A Recovery Key Slot secret (or threshold quorum) is confirmed or
+   suspected to have been exposed while the corresponding wrapped KEK slot
+   was accessible to an adversary (Section 11.5.2).
+4. Nonce reuse under a KEK or under a record's DEK is confirmed or
+   suspected, or nonce uniqueness cannot be assured after state rollback
+   or loss (Sections 2.2.1 and 11.3).
+5. An individual record's unwrapped DEK is confirmed or suspected to have
+   been exposed (applies at minimum to that affected revision).
+
+#### Mandatory remediation procedure
+
+When any trigger condition above holds, the implementation MUST execute
+the following steps under authenticated Principal authority:
+
+1. **Revoke compromised keys and slots:** Durably revoke every compromised
+   `KeySlot` (destroying its `wrapped_kek`) and mark `KEK_old` as revoked
+   (`target_type: "kek"` in durable revocation history). Generate a fresh
+   256-bit `KEK_new` and wrap it ONLY into verified, uncompromised active
+   Device and Recovery Key Slots.
+2. **Replace DEK and re-encrypt payload:** For every affected active
+   revision to be retained, the Principal's client MUST:
+   - verify `ams.wrap_aad/0.1` and `ams.aad/0.1` and decrypt `payload`
+     locally;
+   - generate a fresh 256-bit random `DEK_new` with a fresh opaque
+     `sealed_payload.key_id`;
+   - select or reserve a fresh `record_id` at `version = prev.version + 1`
+     with `supersedes = prev.record_id` and
+     `provenance.supersession_reason: "re_encryption"`;
+   - encrypt `JCS(payload)` with `AES-256-GCM` using `DEK_new`, a fresh
+     12-byte payload nonce, and the new revision's `ams.aad/0.1`
+     (Section 2.2.1);
+   - wrap `DEK_new` under `KEK_new` with a fresh 12-byte wrap nonce and
+     the new revision's `ams.wrap_aad/0.1` (Section 11.3); and
+   - commit the superseding revision via Principal-authorized `update`
+     (Section 3.5).
+3. **Erase compromised prior revisions:** Invoke Principal-authorized
+   `forget` (Section 4) on all prior revisions whose DEKs were wrapped
+   under `KEK_old` (and destroy all controlled copies of `KEK_old` and
+   compromised `wrapped_dek` values), reporting any deferred backups or
+   unverified copies honestly under Section 4.8.
+4. **Disclose residual exposure:** Explicitly inform the Principal that
+   DEK replacement and payload re-encryption protect the new revisions and
+   remove compromised ciphertexts from live storage, but CANNOT
+   retroactively restore confidentiality for ciphertext and `wrapped_dek`
+   pairs already exfiltrated prior to remediation (consistent with
+   Sections 4.7, 5.6, and 6.7.1).
+
+### 11.7 Cryptographic erasure, profile transitions, and portability
+
+1. **Cryptographic erasure (Section 4.5):** Per-record DEKs satisfy
+   Section 4.5 condition 2 (independent destructibility per revision).
+   However, reporting `disposition: "crypto_erased"` for a revision or for
+   `backups` is permitted ONLY when ALL copies of that revision's
+   `wrapped_dek` across the applicable scope (primary storage, replicas,
+   caches, and backups) AND any plaintext DEK copies are destroyed or
+   rendered permanently inaccessible — or when every KEK and Key Slot
+   capable of unwrapping those copies has been completely destroyed. If an
+   immutable backup retains both `sealed_payload.ciphertext` and
+   `sealed_payload.wrapped_dek` while the wrapping KEK (or a Recovery Key
+   Slot wrapping it) remains recoverable, `backups` MUST be reported as
+   `deferred` (with `deadline` or `retention_policy_ref`) or `unverified`,
+   NEVER `crypto_erased`.
+2. **Connected-Share and profile transitions (Sections 6.4 and 6.7):**
+   - A `ShareDelivery` (Section 6.4.2) MUST NOT disclose the stored
+     revision's per-record DEK or KEK; the client decrypts locally and
+     re-encrypts to the recipient's pinned public key.
+   - Transitioning a record to `connected_assist` (Section 6.7) MUST
+     decrypt locally and transfer only the selected revision under
+     Section 5.1 authorization; neither the DEK, KEK, nor any slot secret
+     may be transferred to the provider.
+   - Transitioning between `sealed` and `connected_share` requires a new
+     revision (`supersession_reason: "service_level_change"`) encrypted
+     with a fresh DEK wrapped under the destination profile's separate
+     KEK.
+3. **Portability (Section 7):** `ciphertext`-mode exports
+   (`ams.export/0.1`) MUST preserve `sealed_payload.wrapped_dek` verbatim
+   with the record and MUST NOT embed plaintext DEKs, plaintext KEKs,
+   device slot private keys, or recovery secrets. Durable `"key_slot"` and
+   `"kek"` revocation entries in `deletion_state.revocations` MUST be
+   applied before admitting any slots or keys during import or backup
+   restoration.
+
+### 11.8 Verified JSON examples
+
+The following objects are reproducible test vectors using test-only keys
+(never use in production): per-record DEK `dek_01JFR9X1` = bytes `10`
+through `2f` (hex), `kek_sealed_01` = bytes `40` through `5f`,
+`kek_sealed_02` = bytes `60` through `7f`, and recovery slot wrapping key
+= bytes `80` through `9f`. The decrypted payload is
+`{"kind":"preference","statement":"Dark mode."}`.
+
+#### Envelope-encrypted `Sealed` record (wrapped under `kek_sealed_01`)
+
+```json
+{
+  "schema_version": "ams.record/0.1",
+  "record_id": "rec_01JFR9X1A2B3C4D5E6F7G8H9J0",
+  "lineage_id": "lin_01JFR9X1A2B3C4D5E6F7G8H9J0",
+  "version": 1,
+  "owner_id": "usr_7f9a2c41",
+  "namespace": "ns_hmac_8a1f4c9d",
+  "service_level": "sealed",
+  "status": "active",
+  "created_at": "2026-12-27T08:00:01Z",
+  "effective_at": "2026-12-27T08:00:00Z",
+  "expires_at": null,
+  "supersedes": null,
+  "superseded_by": null,
+  "content_hash": "sha256:4acb1c2d4aa2e6522fa5589c16e748b29c9c1fae01c1549a85fc0371084d61a4",
+  "provenance": {
+    "source_type": "user_explicit",
+    "actor_id": "actor_opaque_01",
+    "observed_at": "2026-12-27T08:00:00Z"
+  },
+  "payload": null,
+  "sealed_payload": {
+    "alg": "AES-256-GCM",
+    "key_id": "dek_01JFR9X1",
+    "nonce": "AAAAAAAAAAAAAAAB",
+    "aad_version": "ams.aad/0.1",
+    "aad_fields": ["schema_version", "record_id", "lineage_id", "version", "owner_id", "namespace", "service_level", "supersedes", "expires_at", "effective_at", "provenance", "blind_tokens"],
+    "ciphertext": "-6z0NjTcc7-HKEKb2qQxCbzmFj86hA-2AbosiDP1YddU3TjtvUQ3gxKsDzsc0KRmHAay-cgtDumt_YBhSr0",
+    "wrapped_dek": {
+      "alg": "AES-256-GCM",
+      "kek_id": "kek_sealed_01",
+      "nonce": "AAAAAAAAAAAAAAAB",
+      "aad_version": "ams.wrap_aad/0.1",
+      "ciphertext": "o79hIoaz8lYIk5PSkP5zcvN5CLogN0KDTdZ0ajziOCTiUNTD-tovz6wmfil3sMdv"
+    }
+  }
+}
+```
+
+#### Routine KEK rotation (`rewrap_dek` to `kek_sealed_02`)
+
+Only `sealed_payload.wrapped_dek` changes; `key_id`, `nonce`,
+`ciphertext`, payload AAD, `content_hash`, and `version` remain identical:
+
+```json
+{
+  "operation": "rewrap_dek",
+  "idempotency_key": "idem_rewrap_20261227_001",
+  "record_id": "rec_01JFR9X1A2B3C4D5E6F7G8H9J0",
+  "expected_kek_id": "kek_sealed_01",
+  "wrapped_dek": {
+    "alg": "AES-256-GCM",
+    "kek_id": "kek_sealed_02",
+    "nonce": "AAAAAAAAAAAAAAAB",
+    "aad_version": "ams.wrap_aad/0.1",
+    "ciphertext": "wvGtMLcsa1XkoCrF6rn_CDT2zOXatSsqqgD2wODyUNs9QcFvsAueut2ITjJ5ujyw"
+  }
+}
+```
+
+#### Recovery `KeySlot` wrapping `kek_sealed_02`
+
+```json
+{
+  "schema_version": "ams.key_slot/0.1",
+  "slot_id": "slot_rec_01",
+  "slot_type": "recovery",
+  "slot_version": 1,
+  "owner_id": "usr_7f9a2c41",
+  "service_level": "sealed",
+  "kek_id": "kek_sealed_02",
+  "device_id": null,
+  "status": "active",
+  "created_at": "2026-12-27T08:05:00Z",
+  "revoked_at": null,
+  "alg": "AES-256-GCM",
+  "kdf": null,
+  "nonce": "AAAAAAAAAAAAAAAB",
+  "ephemeral_public": null,
+  "aad_version": "ams.slot_aad/0.1",
+  "wrapped_kek": "sc76N-CUNyoBm_AUq69HmqzAUAEFaPkmjqtz_Yrt6rJbY2XcytVsCXVASYhMrjEA"
+}
+```
