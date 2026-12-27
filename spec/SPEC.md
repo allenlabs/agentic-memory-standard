@@ -1980,5 +1980,56 @@ and undeclared capabilities are unavailable for that session.
   major version bump.
 - The reference plugin is released together with the specification; the
   `AMS-PLUGIN-*` tests run against each release.
-```
 
+---
+
+## 10. Storage Binding
+
+A dedicated AMS database is OPTIONAL. A storage binding MAY use an
+external repository as the single source of truth (SSOT) for memory
+records. Examples include files in an Obsidian Vault, Notion pages,
+EdgeEver notes, and files in Google Drive.
+
+### 10.1 Binding declaration
+
+Each binding MUST declare the authoritative repository, supported
+operations and service profiles, and the rules for mapping each
+`MemoryRecord` to and from native units. The rules MUST specify how
+`record_id` and `version` identify a revision, how fields are encoded,
+and how moves, renames, direct edits, and deletions are reconciled.
+Native write access alone MUST NOT authorize an AMS mutation.
+
+For each item below, the binding MUST identify the authoritative
+storage location (such as native metadata, a sidecar file, or a separate
+log), how entries link to records, and how they stay consistent with
+native changes. Any missing state MUST be disclosed under Section 10.2.
+
+| State | What the binding MUST account for |
+|---|---|
+| Provenance | Source attribution and derivation links used by `explain`. |
+| Supersession | Revision status, `supersedes`, `superseded_by`, and atomic updates to both revisions. |
+| Forget | Tombstones, propagation targets, and Section 4.8 reports, including how stale copies are prevented from restoring forgotten records. |
+| Exposure | Durable pre-disclosure attempts and their outcomes, including outcomes that remain unknown. |
+
+### 10.2 Guarantee level
+
+Each binding MUST publish a `guarantee_level` for its declared scope.
+
+| Level | Meaning |
+|---|---|
+| `full` | The binding guarantees all applicable AMS semantics throughout the declared scope. |
+| `partial` | The binding guarantees a specified subset of applicable semantics and identifies the limits of each remaining guarantee. |
+| `best-effort` | The binding attempts to preserve AMS semantics but guarantees no fixed subset across the declared scope. |
+
+The declaration MUST list each weakened or unsupported semantic, the
+affected operations and conditions, and the observable consequence or
+failure behavior. It MUST explicitly state when there are no gaps.
+For example, if deletion of provider backups cannot be verified, the
+binding MUST disclose that limit and report the affected target as
+`unverified` under Section 4.8.
+
+Guarantee levels describe storage capabilities. They MUST NOT relax
+Section 0 or substitute for conformance under Sections 6 and 8. A binding
+MUST refuse any operation that would violate Section 0. For example,
+if it cannot durably record an exposure attempt, it MUST refuse
+disclosure even at `best-effort`.
