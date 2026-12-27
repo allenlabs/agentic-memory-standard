@@ -1,0 +1,23 @@
+name: Specification review
+description: Comment on the AMS v0.1 draft
+title: "[review] "
+labels: ["spec-review"]
+body:
+  - type: input
+    id: section
+    attributes:
+      label: Section
+      placeholder: e.g. 4.3 Propagation rules
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong, ambiguous, or unimplementable?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
