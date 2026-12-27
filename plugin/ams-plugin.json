@@ -1,17 +1,171 @@
 {
+  "id": "com.allenlabs.ams.reference",
   "name": "ams-memory",
   "version": "0.1.0",
-  "spec": "agentic-memory-standard",
-  "spec_version": "0.1",
-  "profiles": ["AMS-Sealed", "AMS-Connected-Share", "AMS-Connected-Assist"],
+  "ams_version": ">=0.1.0 <0.2.0",
+  "profiles": [
+    "AMS-Sealed",
+    "AMS-Connected-Share",
+    "AMS-Connected-Assist"
+  ],
   "capabilities": {
-    "operations": ["add", "search", "get", "update", "forget", "explain"],
-    "embeddings_required": false,
-    "server_embeddings": "assist-only-with-grant",
-    "forget_propagation": true,
-    "exposure_history": true,
-    "portability": "export-import-with-loss-report"
+    "operations": [
+      "add",
+      "search",
+      "get",
+      "update",
+      "forget",
+      "explain",
+      "export",
+      "import",
+      "issue_grant",
+      "get_grant",
+      "revoke_grant",
+      "get_forget_report"
+    ],
+    "service_levels": [
+      "sealed",
+      "connected_share",
+      "connected_assist"
+    ],
+    "embeddings": "none",
+    "derived_data_propagation": {
+      "enabled": true,
+      "scope": [
+        "primary_record",
+        "derived_records",
+        "summaries",
+        "embeddings",
+        "search_indexes",
+        "caches",
+        "agent_context",
+        "training_datasets",
+        "deliveries",
+        "backups"
+      ]
+    },
+    "exposure_recording": true,
+    "grant_enforcement": "technical",
+    "loss_reporting": true
   },
-  "bindings": ["mcp", "local"],
+  "entry": "./reference/ams.mjs",
+  "mcp": {
+    "binding_version": "0.1.0",
+    "namespace": "ams.",
+    "error_codes": [
+      "GRANT_DENIED",
+      "NOT_FOUND",
+      "CONFLICT_STALE_VERSION",
+      "IDEMPOTENCY_CONFLICT",
+      "INVALID_SERVICE_LEVEL_PAYLOAD",
+      "UNSUPPORTED_FOR_SERVICE_LEVEL",
+      "ASSIST_OPT_IN_REQUIRED",
+      "VERSION_INCOMPATIBLE",
+      "INVALID_REQUEST"
+    ],
+    "tools": [
+      {
+        "name": "ams.add",
+        "operation": "add",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.search",
+        "operation": "search",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.get",
+        "operation": "get",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.update",
+        "operation": "update",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.forget",
+        "operation": "forget",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        }
+      },
+      {
+        "name": "ams.explain",
+        "operation": "explain",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.export",
+        "operation": "export",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.import",
+        "operation": "import",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.issue_grant",
+        "operation": "issue_grant",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.get_grant",
+        "operation": "get_grant",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      },
+      {
+        "name": "ams.revoke_grant",
+        "operation": "revoke_grant",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        }
+      },
+      {
+        "name": "ams.get_forget_report",
+        "operation": "get_forget_report",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        }
+      }
+    ]
+  },
+  "permissions": {
+    "network_egress": [],
+    "keystore": "client-local",
+    "storage": "local-memory"
+  },
   "license": "Apache-2.0"
 }
