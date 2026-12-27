@@ -2,13 +2,52 @@
 
 Status: draft for public review. Normative language follows RFC 2119.
 
-# Agentic Memory Standard (AMS) v0.1 — Specification Draft (Sections 1–3)
+
 
 - **Status:** Draft Specification (v0.1)
 - **Repository:** `allenlabs/agentic-memory-standard`
 - **Governance Note:** Developed as an open specification intended for eventual transfer to a neutral standards foundation (e.g., AAIF).
 
 ---
+
+
+## 0. Normative decisions for public review
+
+Where later sections conflict with this section, this section wins.
+These decisions were adopted after internal review of the first draft.
+
+1. **Connected-Share is a blind relay.** The client re-encrypts to the
+   chosen recipient; the Store holds ciphertext only, never plaintext
+   or recipient keys. `payload` MUST be null for `connected_share`,
+   exactly as for `sealed`. The Store MUST NOT run content search
+   (including lexical search) over Share records.
+2. **Mutations are Principal-only in v0.1.** `add`, `update`, `forget`,
+   profile transitions, and grant issuance require the Principal.
+   Grants authorize reading and Assist processing only.
+3. **Assist needs one complete basis.** Plaintext processing requires
+   the Assist profile, Principal opt-in, and an active Assist grant
+   covering the operation; embeddings additionally require the grant
+   to name them, and retention requires a persistent grant.
+4. **Nonce uniqueness is per encryption key**, across all records,
+   retries, recovery, and devices.
+5. **Idempotency never resurrects data.** A replayed response MUST be
+   revalidated against current authorization and deletion state;
+   response caches are forget-propagation targets.
+6. **Import cannot resurrect.** Tombstones and revocations win over
+   imported state; imported grants start inactive and need Principal
+   re-approval.
+7. **Profile transitions re-encrypt client-side** for the target
+   records only. Sealed shared or root keys MUST NOT be transferred
+   to the provider.
+8. **Grant evaluation is single-basis and fail-closed.** One grant
+   must authorize the whole request; unknown or must-understand
+   constraints deny. Grants are record-level in v0.1; field projection
+   is a client-side option.
+9. **Exposure is recorded before disclosure** as a durable attempt
+   record, then completed with the outcome; unknown outcomes stay
+   visible as unknown.
+10. **Forget report vocabulary** is defined once in Section 4.8 and
+    used identically by conformance tests and the plugin.
 
 ## 1. Scope and Terminology
 
@@ -138,7 +177,7 @@ AMS v0.1 uses an append-only revision model for memory updates to preserve audit
    - Persist `R_new` with `status == "active"`, `supersedes == R_prev.record_id`, and `superseded_by == null`; AND
    - Update `R_prev` to set `status = "superseded"` and `superseded_by = R_new.record_id`.
 4. **No Branching / Optimistic Concurrency:** If a client attempts to supersede a record whose `status` is not `"active"` (e.g., already `"superseded"` or `"forgotten"`), the Store MUST reject the operation with error code `CONFLICT_STALE_VERSION`.
-5. **Interaction with `forget`:** Superseding a record does NOT delete prior revisions; prior revisions remain addressable by `record_id` for audit and `explain` until explicitly removed by `forget` (Section 6). A `forgotten` record MUST NOT be superseded or reactivated.
+5. **Interaction with `forget`:** Superseding a record does NOT delete prior revisions; prior revisions remain addressable by `record_id` for audit and `explain` until explicitly removed by `forget` (Section 4). A `forgotten` record MUST NOT be superseded or reactivated.
 
 ### 2.5 JSON Examples
 
@@ -240,7 +279,7 @@ AMS v0.1 uses an append-only revision model for memory updates to preserve audit
 
 ### 3.1 Common Operational Rules
 
-1. **Authorization and Scope:** Every operation MUST be authenticated and authorized against either the Principal's credentials or an active `DisclosureGrant` (Section 4). A grantee MUST NOT access records outside its grant's namespace, record scope, or service-level allowance.
+1. **Authorization and Scope:** Every operation MUST be authenticated and authorized against either the Principal's credentials or an active `DisclosureGrant` (Section 5). A grantee MUST NOT access records outside its grant's namespace, record scope, or service-level allowance.
 2. **Auditability:** Read operations (`search`, `get`) performed under a `DisclosureGrant` (or by any non-Principal actor) MUST emit an `ExposureEvent` (Section 5).
 3. **Service-Level Enforcement:**
    - Under `sealed`, the Store MUST reject any request containing a non-null `payload` with `INVALID_SERVICE_LEVEL_PAYLOAD`, MUST NOT generate embeddings, and MUST NOT inspect decrypted semantics.
@@ -480,7 +519,7 @@ Retrieves a single `MemoryRecord` by exact `record_id`, or resolves the current 
    - When addressed by `record_id`, the Store MUST return that exact revision, including when its `status` is `"superseded"` or `"expired"`, provided the caller is authorized.
    - When addressed by `lineage_id`, the Store MUST return the revision with the highest `version` in that lineage whose `status` is `"active"` (unless `include_expired: true` is set and the latest revision is `"expired"`). If all revisions in the lineage have been forgotten, the Store MUST return `NOT_FOUND`.
 3. **Forgotten Records:**
-   - If a requested `record_id` has been processed by `forget`, the Store MUST NOT return its `payload`, `sealed_payload`, `blind_tokens`, or sensitive provenance. It MUST return `NOT_FOUND` (unless the Principal explicitly requests tombstone verification via `explain` as specified in Section 7).
+   - If a requested `record_id` has been processed by `forget`, the Store MUST NOT return its `payload`, `sealed_payload`, `blind_tokens`, or sensitive provenance. It MUST return `NOT_FOUND` (unless the Principal explicitly requests tombstone verification via `explain` as specified in Section 3.6).
 4. **Lineage History Option:**
    - A `get` request MAY set `include_lineage_summary: true`, in which case the response includes an ordered list of `{record_id, version, status, created_at}` entries for non-forgotten revisions in the lineage to support client-side inspection without returning all full payloads.
 
@@ -568,7 +607,7 @@ Replaces an active `MemoryRecord` by creating an immutable superseding revision 
 3. **Service-Level Transition Rules:**
    - A Principal MAY change `service_level` via `update` with `supersession_reason: "service_level_change"`:
      - **Downgrade (`sealed` -> `connected_share` or `connected_assist`, or `connected_share` -> `connected_assist`):** MUST be explicitly authorized by the Principal (never autonomously by a grantee or the Store). When downgrading from `sealed`, the client decrypts locally and submits the new `Connected` `payload`. When transitioning to `connected_assist`, the Store MUST verify active Principal opt-in to the quasi-plaintext disclosure notice.
-     - **Upgrade (`connected_assist` -> `connected_share` or `sealed`, or `connected_share` -> `sealed`):** MUST immediately trigger purging of any server-side embeddings or assistive Derived Data associated with the superseded `connected_assist` revision (per Section 6 derivation purge rules). Note that prior `Connected` revisions in the lineage remain plaintext unless also targeted by `forget`; clients seeking full operator-blind erasure of prior plaintext history MUST follow an upgrade with `forget` on prior revisions.
+     - **Upgrade (`connected_assist` -> `connected_share` or `sealed`, or `connected_share` -> `sealed`):** MUST immediately trigger purging of any server-side embeddings or assistive Derived Data associated with the superseded `connected_assist` revision (per Section 4 derivation purge rules). Note that prior `Connected` revisions in the lineage remain plaintext unless also targeted by `forget`; clients seeking full operator-blind erasure of prior plaintext history MUST follow an upgrade with `forget` on prior revisions.
 4. **Derived Data Synchronization:**
    - Upon committing `update`, the Store MUST update or invalidate all Derived Data (indexes, caches, and—if under `connected_assist`—embeddings) so that default `search` reflects only the new active revision and does not surface stale superseded content.
 5. **Atomicity and Output:**
@@ -1569,9 +1608,6 @@ An implementation MUST identify which tests were performed through public interf
 A conformance report MUST identify the tested implementation version, configuration, profile, test results, and any untested deployment assumptions.
 
 Passing a finite conformance test suite MUST NOT be represented as proof that an implementation is free of undiscovered access paths or implementation defects.
-조사 완료. 기존 `SPEC.md` 스텁, `DESIGN-DECISIONS.md`, `SYNTH-levels.md`의 확정 사항(프로파일 3분할, grant 필드 어휘, 노출 이력 완전성 상태, claim 규칙)과 용어를 맞췄고, codex 프롬프트에서 섹션 4-6 담당 범위(forget 전파 보고 형식, grant/exposure 필드, 프로파일 불변식)를 확인해 그 부분은 재정의하지 않고 교차참조만 걸었습니다. 파일은 수정하지 않고 초안만 아래에 싣습니다.
-
-```markdown
 Draft sections 7-9 for the AMS v0.1 specification. Normative language
 (MUST/SHOULD/MAY) follows RFC 2119. Cross-references to Sections 4-6
 follow the master section partition: Section 4 defines forget
@@ -1946,8 +1982,3 @@ and undeclared capabilities are unavailable for that session.
   `AMS-PLUGIN-*` tests run against each release.
 ```
 
-병합 시 참고할 점 세 가지:
-
-1. **번호 재배열 필요**: 현재 `spec-repo/spec/SPEC.md`는 섹션 1-5 스텁이라, §5 "Conformance" 스텁은 위 §8로 흡수되고 전체 번호를 다시 매겨야 합니다.
-2. **교차참조 가정**: 섹션 4가 forget 전파의 아티팩트별 보고 형식(`deleted`/`unconfirmed`/`failed`)을, 섹션 5가 grant 필드와 `grant_enforcement` 어휘(`technical`/`contractual`/`organizational`/`unknown`)를 정의한다고 보고 재정의 없이 참조만 걸었습니다. 4-6 초안이 나오면 용어 싱크가 필요합니다.
-3. **제가 판단한 구조**: 이식성과 플러그인도 차별점이므로 conformance 테스트를 프로파일별 그룹 외에 `AMS-PORT-*`(전 프로필 공통 필수)와 `AMS-PLUGIN-*` 그룹으로 분리했습니다. 프로파일에 종속시켜야 한다는 의견이면 조정 가능합니다.
