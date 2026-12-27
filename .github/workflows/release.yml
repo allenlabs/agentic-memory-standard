@@ -1,0 +1,17 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: node --test plugin/reference/ams.test.mjs plugin/reference/crypto.test.mjs
+      - run: tar czf ams-plugin-${{ github.ref_name }}.tar.gz plugin spec README.md LICENSE
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ams-plugin-${{ github.ref_name }}.tar.gz
+          generate_release_notes: true
