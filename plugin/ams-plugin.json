@@ -1,0 +1,17 @@
+{
+  "name": "ams-memory",
+  "version": "0.1.0",
+  "spec": "agentic-memory-standard",
+  "spec_version": "0.1",
+  "profiles": ["AMS-Sealed", "AMS-Connected-Share", "AMS-Connected-Assist"],
+  "capabilities": {
+    "operations": ["add", "search", "get", "update", "forget", "explain"],
+    "embeddings_required": false,
+    "server_embeddings": "assist-only-with-grant",
+    "forget_propagation": true,
+    "exposure_history": true,
+    "portability": "export-import-with-loss-report"
+  },
+  "bindings": ["mcp", "local"],
+  "license": "Apache-2.0"
+}

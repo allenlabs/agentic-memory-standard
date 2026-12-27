@@ -36,3 +36,9 @@ Draft v0.1 in progress. See `spec/SPEC.md`.
 Apache-2.0 for code and, during the draft phase, specification text.
 A dedicated specification IP policy will be reviewed before external
 contributions are accepted. Contributions require DCO sign-off.
+
+## Agent plugin
+
+`plugin/` contains the standardized agent plugin: manifest, capability
+declaration, and a dependency-free reference implementation of the core
+operations with tests.
