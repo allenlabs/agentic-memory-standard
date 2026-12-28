@@ -61,6 +61,7 @@ Specifically, AMS v0.1 specifies:
 2. **Core Operations:** `add`, `search`, `get`, `update` (Section 3), `forget` (Section 4), and `explain` (Section 3.6).
 3. **Service Levels:** `Sealed` (operator-blind, client-decrypted) and `Connected` (separated into `Share` and `Assist` capability tiers).
 4. **Normative Guarantees:** Embedding-free core interoperability, provenance retention, explicit supersession, propagation of `forget` to derived data, semantic-preserving portability, and conformance-testable behavior.
+5. **Unified Principal and Organizational Memory Extension:** Generalization of `Principal` to both `individual` and `organization` entities over the same core record, grant, key-lifecycle, and audit primitives — without separating personal core from enterprise tenant models (Section 12).
 
 ### 1.2 Design Constraints and Non-Goals
 
@@ -75,7 +76,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 
 ### 1.4 Terminology
 
-- **Principal (User / Memory Owner):** The human or organizational entity that owns a memory store, controls encryption keys in Sealed and Share, and authorizes service-level transitions or disclosures.
+- **Principal (Memory Owner):** A unified `individual` (human) or `organization` (collective/enterprise) entity that owns a memory store (`owner_id`), controls encryption keys in Sealed and Share, and authorizes mutations, service-level transitions, or disclosures (Section 12.1). Both principal types share the same core `MemoryRecord`, `DisclosureGrant`, `ExposureEvent`, and `KeySlot` primitives.
 - **Store (Memory Provider):** The service or runtime implementing AMS operations over a Principal's memory records.
 - **Client:** An agent runtime, application, or user tool invoking AMS operations on behalf of a Principal or an authorized grantee.
 - **Service Level:** The operational trust boundary governing whether the Store may access record plaintext and perform server-side derivation:
@@ -94,7 +95,14 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 - **Blind Token:** A client-computed, keyed cryptographic token (e.g., HMAC over a normalized attribute) attached to a record to permit exact-match server filtering without revealing plaintext values.
 - **Data Encryption Key (DEK):** A fresh, per-revision 256-bit symmetric key used to encrypt one `MemoryRecord` payload under `sealed` or `connected_share` (defined in Section 11).
 - **Key Encryption Key (KEK):** A Principal- and profile-scoped 256-bit symmetric master wrapping key used to wrap per-record DEKs into `sealed_payload.wrapped_dek` (defined in Section 11).
-- **Key Slot:** An authenticated wrapped-KEK entry bound either to a specific user-controlled device (`device` slot) or to a user-controlled recovery mechanism (`recovery` slot) (defined in Section 11.5).
+- **Key Slot:** An authenticated wrapped-KEK entry bound either to a specific user-controlled device (`device` slot), a user-controlled recovery mechanism (`recovery` slot), or an organizational M-of-N recovery custodian (`org_recovery_share` slot) (defined in Sections 11.5 and 12.4).
+- **OrgMembership:** A revocable binding granting an `individual` Principal role- and OU-scoped access to an `organization` Principal's memory store without transferring record ownership (Section 12.2).
+- **Organizational Unit (OU):** A hierarchical administrative scope within an `organization` Principal used to bound delegated administrator authority, membership policies, and optional key partitioning (Section 12.3).
+- **Retention Class:** An envelope classification (`retention_class`) governing minimum preservation rules and `forget` conflict checks (Section 12.5).
+- **Legal Hold:** An organizational governance overlay that prevents destruction of covered `organization`-owned records during litigation or regulatory inquiry, transitioning conflicting `forget` requests to `conflict_pending` for legal review while suppressing operational access (Section 12.6).
+- **Dual-Plane Audit Log:** Separation of append-only, tamper-evident organizational audit trails into Plane 1 (Governance / Control Plane) and Plane 2 (Data Access / Disclosure Plane, `ExposureEvent`) linked by opaque correlation identifiers (Section 12.7).
+- **Organizational Policy (`OrgPolicy`):** A per-organization, versioned, scope-bound governance rule set configurable across multiple policy types — including `access` (IP allowlist, VPN, device posture), `write` (session taint cross-contamination control), `retention` (class/duration schedules), `logging` (read-to-write correlation and audit plane rules), and reverse-DNS extensions — enforced fail-closed alongside core authorization (Section 12.8).
+- **Session Taint Label:** A sticky, opaque label attached to an agent or client execution context once it reads `organization`-owned memory, enabling Write Policy enforcement and read-to-write audit correlation when that session attempts cross-principal writes (Section 12.8.3).
 
 ---
 
@@ -130,9 +138,10 @@ All timestamps MUST be RFC 3339 UTC strings (e.g., `2026-12-27T07:45:00Z`). Iden
 | `record_id` | Envelope | string | `REQUIRED` | Immutable | Globally unique identifier for this exact record revision. |
 | `lineage_id` | Envelope | string | `REQUIRED` | Immutable | Stable identifier shared across all superseding revisions of the same logical memory. |
 | `version` | Envelope | integer | `REQUIRED` | Immutable | Monotonically increasing positive integer (`>= 1`) within `lineage_id`. |
-| `owner_id` | Envelope | string | `REQUIRED` | Immutable | Identifier of the Principal owning this record. |
+| `owner_id` | Envelope | string | `REQUIRED` | Immutable | Identifier of the owning Principal (`individual` or `organization`, Section 12.1). |
 | `namespace` | Envelope | string | `REQUIRED` | Immutable | Logical partition. MUST be opaque in Sealed and Share. |
 | `service_level` | Envelope | string | `REQUIRED` | Immutable per revision | One of `"sealed"`, `"connected_share"`, or `"connected_assist"`. Changing service level creates a new revision (Section 3.5). |
+| `retention_class` | Envelope | string | `OPTIONAL` | Immutable per revision | Retention classification governing minimum preservation and `forget` conflict checks: `"ephemeral"`, `"standard"` (default when omitted), `"regulated"`, `"permanent"`, or an opaque policy identifier / reverse-DNS extension (Section 12.5). In Sealed and Share, omit when `"standard"` or use only coarse enum values / opaque policy IDs. Outside `ams.aad/0.1` in v0.1. |
 | `status` | Envelope | string | `REQUIRED` | Store-managed | `active`, `superseded` or `expired`. A forgotten revision is represented by a tombstone (Section 4.4). |
 | `created_at` | Envelope | string (RFC 3339) | `REQUIRED` | Immutable | Timestamp when this revision was committed by the Store. |
 | `effective_at` | Envelope | string (RFC 3339) | `OPTIONAL` | Immutable | Domain time. If absent, use `created_at` for filtering only. Preserve omission in storage and export. |
@@ -178,8 +187,8 @@ The additional authenticated data (AAD) MUST be `JCS` of one flat object
 containing exactly those names and their record values, plus `aad_version`,
 `alg` and `key_id` from `sealed_payload`. Use `null` for absent `effective_at`
 and `[]` for absent `blind_tokens` in this object only. Missing required
-fields MUST fail validation. Preserve timestamp strings exactly. Store-assigned
-`created_at`, mutable state, `content_hash` and `sealed_payload.wrapped_dek`
+fields MUST fail validation. Preserve timestamp strings exactly. Store-assigned `created_at`, mutable state, optional `retention_class`
+(Section 12.5), `content_hash` and `sealed_payload.wrapped_dek`
 (Section 11.2) are outside the payload AAD. Because `sealed_payload.key_id`
 identifies the immutable per-record DEK and `wrapped_dek` carries its own
 authenticated wrapping AAD (`ams.wrap_aad/0.1`, Section 11.3), routine KEK
@@ -838,7 +847,11 @@ and the Section 4.8 report, never content. Other lookups return `NOT_FOUND`.
 and a stable client-selected request ID. It targets that exact revision
 and its transitive contributions within the provider's control. Unrelated
 history is outside the request. To forget a whole lineage, target every
-surviving revision. The Store MUST return the Section 4.8 report.
+surviving revision. The Store MUST return the Section 4.8 report. When a
+target is governed by an active `LegalHold` or an unexpired mandatory
+retention policy (`retention_class`), Section 12.6 requires immediate
+operational suppression and transitions the conflict to `conflict_pending`
+for legal review rather than premature destruction or false completion.
 
 An implementation MUST distinguish between the following outcomes:
 
@@ -1061,8 +1074,9 @@ applicable. The following dispositions are the complete vocabulary.
 | `failed` | The required action could not be completed. |
 | `not_applicable` | The implementation has established that the category is unaffected or absent. |
 | `unverified` | The outcome cannot be independently established by the reporting implementation. |
+| `conflict_pending` | Operational access is immediately blocked/quarantined, but destruction is paused pending legal or compliance review of a conflicting legal hold or mandatory retention policy (Section 12.6). |
 
-Each `deferred` result MUST include `deadline` or a bounded `retention_policy_ref`. Each `failed` or `unverified` result MUST include a machine-readable `reason_code`. `invalidated` is temporary. Replace it only after verifying the next disposition.
+Each `deferred` result MUST include `deadline` or a bounded `retention_policy_ref`. Each `failed` or `unverified` result MUST include a machine-readable `reason_code`. Each `conflict_pending` result MUST include a machine-readable `reason_code` (such as `legal_hold_conflict` or `retention_policy_conflict`) and an opaque `conflict_review_id`. `invalidated` is temporary. Replace it only after verifying the next disposition.
 
 Implementations MAY include affected object counts, retry information, and references to supporting evidence.
 
@@ -1074,17 +1088,20 @@ Implementations MAY include affected object counts, retry information, and refer
 | `in_progress` | Propagation is underway. |
 | `completed` | All applicable provider-controlled actions have reached a successful final disposition. |
 | `partial` | Logical deletion is effective, but one or more required actions have failed, are deferred, or cannot be verified. |
+| `conflict_pending` | Operational access is blocked/quarantined, and one or more targets are paused awaiting legal or compliance review of a legal hold or retention conflict (Section 12.6). |
 | `failed` | The implementation could not establish logical deletion of the target record. |
 
-An implementation MUST NOT report `completed` while a required provider-controlled action remains `pending`, `invalidated`, `deferred`, `failed`, or `unverified`.
+An implementation MUST NOT report `completed` while a required provider-controlled action remains `pending`, `invalidated`, `deferred`, `failed`, `unverified`, or `conflict_pending`.
 
-Determine the status in this order. Failure to establish logical deletion
-yields `failed`. Once effective, any controlled `failed`, `deferred` or
-`unverified` result yields `partial`. Otherwise, if work is `pending` or
-`invalidated`, use `accepted` until propagation starts and `in_progress`
-thereafter. Use `completed` only when all controlled actions are final
-(`deleted`, `crypto_erased`, `recomputed` or verified `not_applicable`)
-and the target itself is `deleted` or `crypto_erased`.
+Determine the status in this order. Failure to establish logical access
+blocking yields `failed`. Once operational access is blocked, any
+controlled `conflict_pending` result yields `conflict_pending`. Otherwise,
+any controlled `failed`, `deferred` or `unverified` result yields `partial`.
+Otherwise, if work is `pending` or `invalidated`, use `accepted` until
+propagation starts and `in_progress` thereafter. Use `completed` only when
+all controlled actions are final (`deleted`, `crypto_erased`, `recomputed`
+or verified `not_applicable`) and the target itself is `deleted` or
+`crypto_erased`.
 
 Independently controlled copies MAY remain outside the aggregate completion scope, provided that their disposition is explicitly reported in `limitations`.
 
@@ -1181,7 +1198,13 @@ required grant permissions for the entire request MUST coexist on one
 grant. For example, sending Assist output to an independent recipient
 requires both `assist` and `share` on the same grant. Principal authority
 for a mutation is a separate prerequisite. A service may propose a new
-memory, but only a Principal-authorized write can commit it.
+memory, but only a Principal-authorized write can commit it. For an
+`organization` Principal (Section 12.1), Principal authority is exercised
+solely through authenticated human/administrative representatives holding
+an active `OrgMembership` and `OrgRole` covering the operation and target
+OU/scope (Sections 12.2–12.3); a `DisclosureGrant` STILL MUST NOT authorize
+organizational mutations, and an agent MUST NOT use a member's or admin's
+session as its own Principal authority.
 
 ### 5.2. DisclosureGrant
 
@@ -1190,9 +1213,9 @@ A `DisclosureGrant` MUST contain the following fields:
 | Field | Required | Description |
 |---|---|---|
 | `grant_id` | Yes | Unique, stable identifier. |
-| `grantor_id` | Yes | Authenticated owning Principal in v0.1. |
-| `subject_id` | Yes | Memory owner, equal to `grantor_id` in v0.1. |
-| `recipient_id` | Yes | Designated recipient. For provider-only processing, the processing service. |
+| `grantor_id` | Yes | Authenticated owning Principal (`individual` or `organization`) in v0.1. |
+| `subject_id` | Yes | Memory owner Principal (`individual` or `organization`), equal to `grantor_id` in v0.1. |
+| `recipient_id` | Yes | Designated recipient Principal (`individual`, `organization`, or processing service). Covers personal-to-org, org-to-org, and org-to-individual sharing uniformly (Section 12.2). |
 | `processor_id` | Conditional | Authorized provider service, required when `assist` is enabled. |
 | `recipient_key_id`, `recipient_key_version` | Conditional | Opaque key identifier and positive version pinned for every Share relay (Section 6.4). |
 | `scope` | Yes | `record_ids` is a nonempty list of unique exact revision IDs. `membership` MUST be `snapshot`. See Section 5.4. |
@@ -1336,9 +1359,16 @@ The `future` permission MUST NOT expand record scope or authorize retention.
 2. When a grant is required, select exactly one `grant_id` for the entire
    request. Validate the issuer, consent, identity bindings, execution,
    active state, time (`issued_at <= now < expires_at`), revocation,
-   consumption, operations, permissions and all constraints. Unknown,
-   unsupported or unenforceable security conditions MUST deny access,
-   including during import, negotiation and plugin execution.
+   consumption, operations, permissions and all constraints. When the
+   subject or grantor is an `organization` Principal with active
+   organizational Access Policies (Section 12.8.2), evaluate all applicable
+   Access Policy conditions (such as verified IP allowlist, VPN/private-
+   network attestation, and device posture) conjunctively with that single
+   grant; policies only restrict and MUST NEVER expand scope, combine
+   grants, or substitute for a grant. Unknown, unsupported or unenforceable
+   security conditions or mandatory policy rules — or missing required
+   verified context — MUST deny access, including during import,
+   negotiation and plugin execution.
 3. Scope is record-level only. Resolve any selection into explicit IDs
    at issuance, subject to the reservation rule in Section 5.2.1. Reject
    field restrictions (including `scope.fields`), dynamic selectors and
@@ -1351,12 +1381,15 @@ The `future` permission MUST NOT expand record scope or authorize retention.
    search form the eligible set under this one grant before generating
    candidates (Section 3.3). Any new derivation must use only eligible
    inputs.
-5. Recheck all conditions, including current opt-in, key status, expiration
-   and deletion state, at admission, job start, and immediately before
-   each release or durable commit. Serialize consumption against competing
-   uses. If any check fails or current state is unavailable, stop, suppress
-   output and discard uncommitted results. Return `GRANT_DENIED` unless
-   the existence-hiding rule in Section 3.1 applies.
+5. Recheck all conditions, including current opt-in, active organizational
+   policies (Section 12.8), key status, expiration and deletion state, at
+   admission, job start, pagination, idempotent replay, and immediately
+   before each release or durable commit. Serialize consumption against
+   competing uses. If any check fails or current state is unavailable,
+   stop, suppress output and discard uncommitted results. Return
+   `GRANT_DENIED` (or `POLICY_DENIED` where authorized to distinguish
+   policy failures) unless the existence-hiding rule in Section 3.1
+   applies.
 
 ### 5.5. Example DisclosureGrant
 
@@ -1855,7 +1888,7 @@ Sealed and Share MUST prevent provider recovery of content or recipient keys by 
 
 Resetting account credentials MAY restore access to encrypted storage without restoring the ability to decrypt existing content.
 
-An implementation MUST disclose when loss of user-controlled recovery material may result in permanent loss of access. Section 11.5.2 specifies the normative Recovery Key Slot format and lifecycle, and Section 11.6 specifies mandatory remediation if a recovery secret or KEK is compromised.
+An implementation MUST disclose when loss of user-controlled recovery material may result in permanent loss of access. Section 11.5.2 specifies the normative Recovery Key Slot format and lifecycle, Section 11.6 specifies mandatory remediation if a recovery secret or KEK is compromised, and Section 12.4 specifies organizational M-of-N threshold recovery slots and admin-level key custody boundaries (preserving the same prohibition on provider-side key recovery and key escrow in Sealed and Share for `organization` Principals).
 
 Only Assist may support provider recovery of content keys. The implementation MUST disclose the resulting capability, enforce Sections 5.1 and 5.7 and isolate recovery from Sealed and Share keys.
 
@@ -1863,7 +1896,7 @@ Only Assist may support provider recovery of content keys. The implementation MU
 
 Section 8 is the single normative test registry. Claims MUST pass its
 applicable tests, including the boundary, recovery and failure cases,
-and report the evidence required by Section 8.9. The same tests apply
+and report the evidence required by Section 8.10. The same tests apply
 to reference implementations. Passing them does not establish the
 absence of undiscovered access paths or implementation defects.
 
@@ -1888,15 +1921,15 @@ and six top-level sections:
   - In `ciphertext` mode, every `sealed` and `connected_share` record
     MUST preserve all immutable Section 2 envelope fields
     (`schema_version`, `record_id`, `lineage_id`, `version`, `owner_id`,
-    `namespace`, `service_level`, `created_at`, `effective_at`,
-    `expires_at`, `supersedes`, `content_hash`, `provenance`, optional
-    `blind_tokens`), lifecycle state (`status`, `superseded_by`),
-    `payload: null`, and the complete `sealed_payload` object (`alg`,
-    `key_id`, `nonce`, `aad_version`, `aad_fields`, `ciphertext`, and
-    `wrapped_dek` when present under Section 11) verbatim so any
-    conformant client holding the key can reconstruct the exact
-    Section 2.2.1 (and Section 11.3) AAD and perform authenticated
-    decryption.
+    `namespace`, `service_level`, optional `retention_class`, `created_at`,
+    `effective_at`, `expires_at`, `supersedes`, `content_hash`,
+    `provenance`, optional `blind_tokens`), lifecycle state (`status`,
+    `superseded_by`), `payload: null`, and the complete `sealed_payload`
+    object (`alg`, `key_id`, `nonce`, `aad_version`, `aad_fields`,
+    `ciphertext`, and `wrapped_dek` when present under Section 11)
+    verbatim so any conformant client holding the key can reconstruct
+    the exact Section 2.2.1 (and Section 11.3) AAD and perform
+    authenticated decryption.
     `connected_assist` records exported in `ciphertext` mode MUST be
     encrypted client-side under Section 2.2.1 or excluded and reported.
   - In `plaintext` mode, each exported record carries its complete
@@ -1912,10 +1945,11 @@ and six top-level sections:
     `deletion_version`, `request_id`), containing no content,
     ciphertext, hashes, tokens, or sensitive provenance.
   - `revocations` — array of durable grant revocation, Assist opt-in
-    withdrawal, and key-lifecycle revocation entries (`source_store_id`,
-    `owner_id`, `target_type` (`"grant"` | `"assist_opt_in"` |
-    `"key_slot"` | `"kek"`), `target_id`, `revoked_at`,
-    `revocation_version`).
+    withdrawal, key-lifecycle revocation, and organizational membership/role/policy
+    revocation entries (`source_store_id`, `owner_id`, `target_type`
+    (`"grant"` | `"assist_opt_in"` | `"key_slot"` | `"kek"` |
+    `"membership"` | `"org_role"` | `"org_policy"`), `target_id`,
+    `revoked_at`, `revocation_version`).
 - `grants` — complete Section 5.2 `DisclosureGrant` objects together
   with their exported lifecycle `state` (`active`, `inactive`,
   `expired`, `exhausted`, or `revoked`) and `revoked_at` if present.
@@ -2141,12 +2175,14 @@ Conformance is assessed per profile: `AMS-Sealed`,
 - `AMS-KEY-*` — mandatory for `AMS-Sealed` and `AMS-Connected-Share`
   implementations (and applicable key-isolation and erasure rules in
   multi-profile deployments, Section 11).
+- `AMS-ORG-*` — mandatory for implementations claiming organizational
+  memory support (Section 12).
 
 Each test states precondition, procedure, and pass criteria. The suite
 is public and versioned with the specification; a conformance claim
 names the suite version. Reference implementations MUST pass the same
 public suite as independent implementations. Tests operationalize the
-invariants of Section 6 and the semantics of Sections 2–7 and 9–11;
+invariants of Section 6 and the semantics of Sections 2–7 and 9–12;
 they do not redefine them.
 
 ### 8.2 Core tests (all profiles)
@@ -2180,7 +2216,7 @@ they do not redefine them.
 | AMS-SEALED-005 | Sealed vault across retries, recovery, and profile transition | Attempt provider-side key recovery (password reset, account recovery, admin op); transition one record to Assist; verify nonces across retries and recovery | Provider recovery cannot decrypt Sealed records; transition re-encrypts only the selected record client-side without transferring Sealed/shared/root keys; nonce uniqueness per encryption key preserved |
 
 AMS-SEALED-003, AMS-SEALED-004, and AMS-SEALED-005 verify what the
-system cannot do (8.9). They do not cover operator behavior outside the
+system cannot do (8.10). They do not cover operator behavior outside the
 tested surfaces; residual metadata (account identifiers, coarse
 timestamps, access patterns, sizes, blind-token equality) MUST be listed
 in the implementation's conformance statement.
@@ -2241,7 +2277,25 @@ in the implementation's conformance statement.
 | AMS-KEY-COMPROMISE-001 | Vault with records under `KEK_old`; simulated KEK compromise (or lost/stolen device or exposed recovery secret) | Execute compromise remediation; inspect new revisions, DEKs, prior revisions, and forget report; attempt to decrypt new revisions using captured `KEK_old` and old `wrapped_dek` | Re-wrapping alone is rejected/insufficient; `KEK_old` is durably revoked and replaced by `KEK_new`; every retained record receives a fresh DEK (new `sealed_payload.key_id`), fresh payload nonce, re-encrypted body, and superseding revision with `provenance.supersession_reason: "re_encryption"`; prior revisions wrapped under `KEK_old` are `forget`-targeted; captured `KEK_old` and old DEKs cannot decrypt the new revisions; residual exposure of previously exfiltrated copies is disclosed |
 | AMS-KEY-ERASE-001 | Envelope-encrypted record R with a pre-deletion immutable backup retaining `wrapped_dek` while KEK remains active; and record R2 whose `wrapped_dek` is destroyed across all controlled copies (or whose wrapping KEK is destroyed everywhere) | Call `forget(R)` and `forget(R2)`; inspect Section 4.8 reports | For R, `backups` MUST NOT be reported as `crypto_erased` while the backup retains `wrapped_dek` and the KEK remains recoverable (reports `deferred` or `unverified` with aggregate `status: "partial"`); for R2, `crypto_erased` is reported only when all Section 4.5 conditions hold |
 
-### 8.9 Claim rules
+### 8.9 Organizational memory extension tests (Section 12)
+
+| ID | Precondition | Procedure | Pass criteria |
+|---|---|---|---|
+| AMS-ORG-PRINCIPAL-001 | `individual` Principal U and `organization` Principal O where U is an active member; U owns personal record Rp and O owns org record Ro | Attempt to read, mutate, place a `LegalHold` on, or recover Rp using O's `super_admin` authority; attempt to mutate Ro using an AI agent holding only a `DisclosureGrant` | O's admins cannot access, mutate, hold, or recover U's personal Rp; agent mutation under a `DisclosureGrant` is denied (Section 0.2); Ro uses the identical `MemoryRecord` schema with `owner_id: O` |
+| AMS-ORG-OFFBOARD-001 | Active member U holding org session, active search cursor, idempotency receipt, queued job, and enrolled org `device` KeySlot | Admin executes `revoke_membership(O, U)` (once with verified clean device wipe, once with lost/unverified device); attempt subsequent reads, cursor continuation, idempotent replay, and import of pre-offboarding backup | Access, active cursors, replays, and queued jobs fail closed immediately (`NOT_FOUND` / `GRANT_DENIED`); U's org `KeySlot` is marked `revoked` with Store-held `wrapped_kek` destroyed; verified wipe triggers Org KEK rotation excluding U; unverified/lost device triggers Section 11.6 DEK replacement + payload re-encryption; old backup/export cannot resurrect U's membership or slot |
+| AMS-ORG-SHARE-001 | Two `organization` Principals O1 and O2; O1 owns `connected_share` record R; O2's share public key pinned out of band | O1 issues a standard Section 5.2 `DisclosureGrant` naming `recipient_id: O2` and relays `ShareDelivery` | Uses the exact Section 5.2 `DisclosureGrant` and Section 6.4 blind relay; single-basis fail-closed evaluation enforced; Store holds ciphertext only (`payload: null`); durable Plane 2 `ExposureEvent` recorded before release; O2 verifies binding and decrypts |
+| AMS-ORG-PROMOTE-001 | `individual` Principal U owns personal `sealed` record Rp; U is member of `organization` Principal O | Exercise Path A (grant-based promotion to O) and Path B (dual-authorized ownership transfer to O); then have U depart O | Path A leaves `owner_id: U` and revocable by U without disclosing personal DEK/KEK; Path B requires both U consent and O write authority, creates a fresh `record_id`/`lineage_id`/`version: 1` with `owner_id: O` client-re-encrypted under O's Org KEK (never transferring personal keys), records both Plane 1 and Plane 2 audit events, leaves Rp untouched unless U explicitly calls `forget(Rp)`, and cuts off U from the transferred org record upon departure |
+| AMS-ORG-RBAC-001 | Organization O with root OU, sub-OUs OU1 and OU2, `super_admin` S, `delegated_admin` D scoped to OU1 only, and `audit_reviewer` A | Have D attempt admin actions in OU1 vs OU2, privilege escalation, and modification of S; attempt to delete last `super_admin` S; have A attempt to mutate records, keys, or audit logs or decrypt Sealed payloads | D succeeds within OU1 only and fails closed on OU2, escalation, and S modification; deleting last `super_admin` is rejected; A reads authorized audit trails only and cannot mutate state or decrypt Sealed/Share content |
+| AMS-ORG-KEY-001 | Organization O on `AMS-Sealed` with Org KEK and 2-of-3 `org_recovery_share` slots across 3 distinct `key_custodian`s | Attempt Org KEK recovery with (a) single `super_admin`, (b) single `key_custodian`, (c) `store_provider` (< M shares / escrow), and (d) 2 distinct authenticated custodians; perform concurrent multi-member DEK wraps | (a), (b), and (c) fail closed (provider escrow rejected on Sealed/Share; single admin cannot hold >= M shares); (d) succeeds client-side/outside Store visibility and emits mandatory Plane 1 audit entries; concurrent wraps preserve Section 0.4 nonce uniqueness |
+| AMS-ORG-HOLD-001 | Org record R1 under active `LegalHold` H and org record R2 with unexpired `retention_class: "regulated"` | Call `forget` on R1 and R2; inspect operational `search`/`get`/Assist access and Section 4.8 reports; resolve R1 via `uphold_hold` then later release H; resolve R2 via `approve_forget` | Both immediately suppress operational access and Assist processing while preserving evidence; both return Section 4.8 `status: "conflict_pending"` and `disposition: "conflict_pending"` with `reason_code` and `conflict_review_id` (NEVER `completed`); `uphold_hold` transitions R1 to `disposition: "deferred"` / `status: "partial"` and automatically completes erasure upon release of H; `approve_forget` completes Section 4 propagation for R2 |
+| AMS-ORG-AUDIT-001 | Organization O exercising governance mutations (membership revocation, legal hold, M-of-N recovery) and data access/disclosure | Inject Plane 1 and Plane 2 audit write failures; execute normal correlated flows; attempt modification/deletion of audit entries as `super_admin` and `store_provider` | Audit write failure blocks both governance mutations (Plane 1) and data disclosures (Plane 2) fail-closed; correlated actions share opaque `correlation_id`; neither plane contains plaintext memory payloads or keys; modification/deletion of audit logs is rejected for all roles including `super_admin` |
+| AMS-ORG-POLICY-ACCESS-001 | Organization O with active Access Policy (`ip_allowlist`, `vpn_required`, `device_conditions`) and active `DisclosureGrant` G | Evaluate requests under G (and org member reads, active search cursors, and idempotent replays) from (a) compliant verified IP/VPN/device context, (b) non-compliant IP or missing VPN/device attestation, (c) unknown mandatory policy rule, and (d) without G while passing Access Policy | (a) succeeds; (b) and (c) fail closed (`POLICY_DENIED`/`GRANT_DENIED`, preserving Section 3.1 `NOT_FOUND` existence hiding on lookups), including on cursor continuation and replay (Section 0.5); (d) fails closed (Access Policy restricts only and never substitutes for or combines grants, Section 0.8) |
+| AMS-ORG-POLICY-WRITE-001 | Conforming PEP/client session reading org O memory under Write Policy configured sequentially as `deny`, `require_approval`, and `audit_only`, plus multi-org session reading O1 (`audit_only`) and O2 (`deny`) | Attempt writes (`add`/`update`) from the tainted session to `individual` Principal U's personal vault under each mode; attempt to clear taint via prompt/non-org read; verify org admin still has no unilateral write/read access to U's vault | Reading org memory attaches an opaque sticky session taint label; `deny` rejects fail-closed (`POLICY_TAINT_WRITE_DENIED`); `require_approval` blocks commit until bound authenticated approval + U's own Principal write authority (Section 0.2) are verified; `audit_only` permits with mandatory correlated audit; multi-org session applies strictest-mode-wins (`deny`); taint cannot be cleared by prompts or ordinary reads |
+| AMS-ORG-POLICY-RETENTION-001 | Organization O with active Retention Policy mapping `ephemeral`, `standard`, `regulated` (`min_retention_days > 0`), and `permanent`, plus an active `LegalHold` on an expiring record | Attempt `add` exceeding `max_retention_days`; call `forget` on an unexpired `regulated` record; attempt contradictory policy (`min_retention_days > max_retention_days`); let an `ephemeral` record under `LegalHold` pass `expires_at` | Oversized `expires_at` is rejected (`POLICY_RETENTION_VIOLATION`); `forget` on unexpired `regulated` record suppresses operational access and returns Section 4.8 `status: "conflict_pending"` / `disposition: "conflict_pending"` (`reason_code: "retention_policy_conflict"`, Section 0.10); contradictory schedule rejected at policy commit; `LegalHold` overrides automatic post-expiry deletion |
+| AMS-ORG-POLICY-LOGGING-001 | Organization O with Logging Policy enabling read-to-write correlation and dual-plane retention | Execute org read followed by tainted personal-vault write (under `audit_only` and `deny`); attempt to configure a Logging Policy disabling pre-disclosure `ExposureEvent` recording or Plane 1 governance audit | Correlated audit entries link originating read `attempt_id`/opaque `taint_chain_ref` to write decision via opaque `session_id` and `correlation_id` WITHOUT leaking memory plaintext or personal `record_id`/`namespace`/payloads into org logs; policy attempting to weaken Section 0.9 or mandatory Plane 1 audit is rejected (`INVALID_REQUEST`) |
+| AMS-ORG-POLICY-ADMIN-001 | Organization O with `super_admin` S, OU-scoped `delegated_ou_admin` D, `security_key_admin` K, `compliance_legal_admin` C, `audit_reviewer` A, `member` M, and `store_provider` P; S sets an org-wide `locked_floor: true` Access/Write policy | Have each role attempt authorized and unauthorized policy creations/modifications across `access`, `write`, `retention`, and `logging`; have D attempt to weaken S's locked floor vs tighten within `admin_scope`; inject Plane 1 audit failure during policy update | Each role succeeds ONLY within its Section 12.8.6 authority matrix; D may tighten within `admin_scope` and is denied weakening locked floors or acting outside `admin_scope`; A, `key_custodian`, M, and P cannot mutate policies; audit write failure blocks policy mutation fail-closed |
+
+### 8.10 Claim rules
 
 - An implementation MAY claim conformance to profile P at AMS version V
   only if every mandatory test for P passes on V with the named suite
@@ -2255,8 +2309,13 @@ in the implementation's conformance statement.
   what operators promise not to do are not conformance claims.
   Best-effort language is not a valid claim for any profile.
 - Properties the suite cannot test (covert logging, backup destruction
-  timing, subprocessor behavior, targeted web-client tampering) MUST NOT
-  be claimed as conformance. They MAY be addressed in a separately
+  timing, subprocessor behavior, targeted web-client tampering, or
+  out-of-band exfiltration such as screenshots, screen recording,
+  photographing displays, manual transcription, or copy-paste outside
+  the AMS boundary) MUST NOT be claimed as conformance. Organizational
+  policy claims (Section 12.8.7) MUST be scoped strictly to policy
+  enforcement at declared AMS enforcement boundaries plus durable audit
+  recording. Out-of-band properties MAY be addressed in a separately
   referenced evidence package (public code, reproducible builds, audit
   reports).
 - An operator-blind claim (Sealed, Share) MUST be conditioned on the
@@ -2380,10 +2439,11 @@ declared, `ams.issue_grant`, `ams.get_grant`, `ams.revoke_grant`, and
   report (`results[]`, optional `artifacts[]`, `limitations[]`, and
   aggregate `status`) using ONLY the Section 4.8 disposition vocabulary
   (`deleted`, `crypto_erased`, `recomputed`, `invalidated`, `pending`,
-  `deferred`, `failed`, `not_applicable`, `unverified`). It MUST NOT
-  report `status: "completed"` while any provider-controlled category or
-  artifact remains `pending`, `invalidated`, `deferred`, `failed`, or
-  `unverified`; report `partial`, `accepted`, `in_progress`, or `failed`
+  `deferred`, `failed`, `not_applicable`, `unverified`,
+  `conflict_pending`). It MUST NOT report `status: "completed"` while any
+  provider-controlled category or artifact remains `pending`, `invalidated`,
+  `deferred`, `failed`, `unverified`, or `conflict_pending`; report
+  `conflict_pending`, `partial`, `accepted`, `in_progress`, or `failed`
   per Section 4.8.1.
 - Embeddings: the plugin MUST NOT compute or transmit provider
   embeddings except under `embeddings: assist-opt-in` with
@@ -2587,10 +2647,13 @@ a three-tier client-controlled envelope encryption hierarchy:
 3. **Key Slots (Device and Recovery Wrapping Keys):**
    - Each active KEK is wrapped into one or more independent `KeySlot`
      entries (Section 11.5): `device` slots for authorized user-controlled
-     devices and `recovery` slots for user-controlled recovery mechanisms.
-   - Each slot uses an independent wrapping key so individual devices or
-     recovery credentials can be enrolled, rotated, or revoked without
-     exposing other slots' keys.
+     devices (or authorized organization member devices under Section 12.4)
+     and `recovery` slots for user-controlled recovery mechanisms (or
+     M-of-N `org_recovery_share` slots for `organization` Principals under
+     Section 12.4.2).
+   - Each slot uses an independent wrapping key so individual devices,
+     departed members, or recovery credentials can be enrolled, rotated, or
+     revoked without exposing other slots' keys.
 
 ### 11.2 DEK wrapping and `wrapped_dek` storage
 
@@ -2790,7 +2853,7 @@ opaque ciphertext metadata. A `KeySlot` MUST contain:
 | :--- | :--- | :--- | :--- |
 | `schema_version` | string | `REQUIRED` | MUST be `"ams.key_slot/0.1"`. |
 | `slot_id` | string | `REQUIRED` | Globally unique opaque slot identifier (`[A-Za-z0-9._:-]`, 1–128 chars). |
-| `slot_type` | string | `REQUIRED` | `"device"` or `"recovery"`. |
+| `slot_type` | string | `REQUIRED` | `"device"`, `"recovery"`, or (for `organization` Principals, Section 12.4) `"org_recovery_share"`. |
 | `slot_version` | integer | `REQUIRED` | Monotonically increasing positive integer (`>= 1`) per `slot_id`. |
 | `owner_id` | string | `REQUIRED` | Owning Principal identifier. |
 | `service_level` | string | `REQUIRED` | `"sealed"` or `"connected_share"`. |
@@ -3089,5 +3152,1312 @@ Only `sealed_payload.wrapped_dek` changes; `key_id`, `nonce`,
   "ephemeral_public": null,
   "aad_version": "ams.slot_aad/0.1",
   "wrapped_kek": "sc76N-CUNyoBm_AUq69HmqzAUAEFaPkmjqtz_Yrt6rJbY2XcytVsCXVASYhMrjEA"
+}
+```
+
+---
+
+## 12. Principal Generalization and Organizational Memory Extension
+
+AMS does **not** split a personal memory core from a separate enterprise
+tenant model. Every `MemoryRecord`, `DisclosureGrant`, `ExposureEvent`,
+`Tombstone`, `KeySlot`, and `Export` document operates over a single
+generalized `Principal` abstraction whose `principal_type` is either
+`"individual"` or `"organization"`.
+
+This section defines the normative organizational memory extension over
+that unified core. Every rule in this section MUST preserve all ten
+Section 0 invariants without exception — including blind `Connected-Share`
+relays (Section 0.1), Principal-only mutations (Section 0.2), complete
+single-basis Assist and grant evaluation (Sections 0.3 and 0.8),
+key-scoped nonce uniqueness (Section 0.4), anti-resurrection across
+idempotency and imports (Sections 0.5 and 0.6), client-side re-encryption
+without transferring Sealed or Share keys (Section 0.7), pre-disclosure
+durable exposure recording (Section 0.9), and Section 4.8 as the sole
+forget report vocabulary (Section 0.10).
+
+### 12.1 Principal model and unified ownership
+
+Every memory owner and grant participant is a `Principal` (`ams.principal/0.1`):
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | string | `REQUIRED` | MUST be `"ams.principal/0.1"`. |
+| `principal_id` | string | `REQUIRED` | Globally unique opaque ASCII identifier (`[A-Za-z0-9._:-]`, 1–128 chars). Used directly in `MemoryRecord.owner_id`, `DisclosureGrant` (`grantor_id`, `subject_id`, `recipient_id`), `KeySlot.owner_id`, and `ExposureEvent.subject_id`. |
+| `principal_type` | string | `REQUIRED` | `"individual"` or `"organization"`. Immutable after creation. |
+| `status` | string | `REQUIRED` | `"active"`, `"suspended"`, or `"terminated"`. |
+| `created_at` | string (RFC 3339) | `REQUIRED` | UTC creation timestamp. |
+| `root_ou_id` | string \| null | `REQUIRED` | Opaque root Organizational Unit identifier when `principal_type == "organization"`; MUST be `null` when `principal_type == "individual"`. |
+| `policy_ref` | string \| null | `OPTIONAL` | Opaque reference to the organization's active `OrgPolicy` bundle/set (Section 12.8), or `null`. |
+
+Normative ownership and authority rules:
+
+1. **Unified record and grant unit:** Record ownership (`MemoryRecord.owner_id`),
+   tombstone scoping (`(source_store_id, owner_id)`), KEK isolation
+   (`(owner_id, service_level)`), and grant issuance/receipt
+   (`DisclosureGrant`) are uniformly per-Principal. Enterprise memory is
+   simply memory whose `owner_id` is an `organization` Principal — never a
+   separate record schema or separate grant system.
+2. **Strict personal/organizational boundary:** An employee's personal
+   memory (`owner_id` = `individual` Principal) and an employer's
+   organizational memory (`owner_id` = `organization` Principal) are
+   strictly isolated Principal domains. An organization and its
+   administrators (including `super_admin`) MUST NOT read, mutate, place a
+   `LegalHold` on, export, or recover keys for an `individual` Principal's
+   personally owned records solely because that individual holds an
+   organizational membership.
+3. **Organizational authorship without ownership:** When an employee authors
+   or updates an organization-owned record, `MemoryRecord.owner_id` MUST be
+   the `organization` Principal ID; the authoring individual is attributed
+   in `provenance.actor_id` (opaque in Sealed and Share per Section 2.3)
+   and encrypted `payload.provenance`, never as `owner_id`.
+4. **Principal-only mutations for organizations (Section 0.2 alignment):**
+   All mutations (`add`, `update`, `forget`, profile/opt-in transitions,
+   `issue_grant`, `revoke_grant`, `export`, `import`, and key-lifecycle
+   operations) STILL require authenticated authority of the owning
+   Principal. An `organization` Principal exercises Principal authority
+   strictly through an authenticated `individual` representative who holds
+   both an active `OrgMembership` and an active `OrgRole` authorizing that
+   specific operation over the target OU/namespace scope (Sections 12.2
+   and 12.3). This organizational authority binding is distinct from a
+   `DisclosureGrant`: a `DisclosureGrant` STILL authorizes reading,
+   disclosure, and Assist processing only, and an AI agent MUST NOT use a
+   member's or administrator's session as its own Principal authority.
+
+### 12.2 Organizational membership, immediate offboarding, cross-org sharing, and promotion
+
+#### 12.2.1 Membership model and access
+
+Employees and authorized contributors access `organization`-owned records
+through an `OrgMembership` (`ams.org_membership/0.1`):
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | string | `REQUIRED` | MUST be `"ams.org_membership/0.1"`. |
+| `membership_id` | string | `REQUIRED` | Globally unique opaque membership identifier (`[A-Za-z0-9._:-]`, 1–128 chars). |
+| `org_id` | string | `REQUIRED` | `principal_id` of the owning `organization` Principal. |
+| `member_id` | string | `REQUIRED` | `principal_id` of the `individual` Principal granted membership. |
+| `ou_id` | string | `REQUIRED` | Assigned Organizational Unit identifier within `org_id`. |
+| `role_ids` | array\<string\> | `REQUIRED` | Nonempty list of active `OrgRole` identifiers assigned to this membership. |
+| `admin_scope` | object \| null | `REQUIRED` | Explicit OU/namespace boundary (`ou_ids`, `include_sub_ous`, optional `namespaces`) for delegated administrative roles; `null` for non-admin or org-wide `super_admin` roles. |
+| `status` | string | `REQUIRED` | `"active"`, `"suspended"`, or `"revoked"`. |
+| `created_at` | string (RFC 3339) | `REQUIRED` | UTC creation timestamp. |
+| `updated_at` | string (RFC 3339) | `REQUIRED` | UTC last-modification timestamp. |
+| `revoked_at` | string (RFC 3339) \| null | `REQUIRED` | UTC revocation timestamp, or `null` while not revoked. |
+
+Every organizational read, write, query pagination step, idempotent replay,
+or administrative action MUST authenticate `member_id` and re-verify
+current `OrgMembership.status == "active"`, matching `org_id`, assigned
+`role_ids`, and `ou_id`/`admin_scope` at admission, job start, and
+immediately before disclosure or commit (matching Section 5.4 step 5).
+
+#### 12.2.2 Immediate revocation on departure (offboarding)
+
+When an employee departs, is terminated, or is suspended, invoking
+`revoke_membership(org_id, membership_id)` (or `suspend_membership`) MUST
+execute fail-closed immediate access cutoff atomically:
+
+1. **Durable membership revocation:** Atomically transition
+   `OrgMembership.status` to `"revoked"` (or `"suspended"`), record
+   `revoked_at`, and append a durable revocation entry
+   (`target_type: "membership"`, `target_id: membership_id`) advancing
+   `(source_store_id, org_id)` `deletion_epoch` (Sections 4.4 and 7.1).
+2. **Immediate operational cutoff:** Reject all new and in-flight reads,
+   writes, `explain` calls, active `search` cursors, idempotent replays
+   (Section 0.5), and queued background jobs relying on `membership_id`.
+   Return `NOT_FOUND` on record lookups (preserving Section 3.1 existence
+   hiding) or `GRANT_DENIED` on administrative calls.
+3. **Token and delegated capability invalidation:** Immediately invalidate
+   all session credentials, access tokens, and membership-conditioned
+   capabilities bound to `(org_id, member_id)`. Distributed authorization
+   caches MUST invalidate immediately or fail closed when current
+   membership state cannot be verified (Section 5.6).
+4. **Cryptographic key-slot revocation and Org KEK remediation:**
+   Atomically revoke every `device` `KeySlot` bound to `(org_id,
+   member_id)` — destroying Store-held `wrapped_kek` and recording durable
+   `"key_slot"` revocations per Section 11.5.1 — and trigger mandatory
+   post-revocation Org KEK remediation:
+   - If the departed member's managed endpoint undergoes verified clean
+     local key wipe with no suspected unauthorized access, complete with
+     Section 11.4 Org KEK re-wrapping excluding the revoked member's slots.
+   - If local key erasure cannot be verified (e.g., lost/stolen device,
+     unmanaged BYOD, or suspected exfiltration), fail closed to
+     Section 11.6 (DEK replacement + payload re-encryption + `forget` of
+     prior revisions) across the affected KEK scope.
+5. **Mandatory Plane 1 audit:** Commit a `membership_revoked` (or
+   `membership_suspended`) Plane 1 Governance Audit event atomically with
+   the revocation (Section 12.7).
+6. **Anti-resurrection and honest limits:** Sync, import, and backup
+   restoration MUST apply durable `"membership"` and `"key_slot"`
+   revocations before admitting any state (Section 0.6). A revoked
+   `membership_id` MUST NEVER be reactivated; rehiring a former employee
+   MUST issue a fresh `membership_id` and enroll fresh key slots.
+   Consistent with Sections 4.7 and 11.5.1, revocation MUST NOT be
+   represented as retroactively erasing plaintext already copied to an
+   unmanaged device prior to departure.
+
+#### 12.2.3 Cross-organization sharing (same `DisclosureGrant`)
+
+Sharing memory between two `organization` Principals (`org_A` → `org_B`),
+or between an `organization` Principal and an external `individual`
+Principal, uses the **exact same `DisclosureGrant` (Section 5.2)** and
+blind `ShareDelivery` relay (Section 6.4) — AMS defines no separate
+enterprise federation grant primitive.
+
+1. **Grant issuance:** An authorized representative of `org_A` (holding
+   grant-issuance privilege for the target OU/scope) issues a standard
+   Section 5.2 `DisclosureGrant` with `grantor_id: org_A`,
+   `subject_id: org_A`, `recipient_id: org_B`, explicit record-level
+   `scope.record_ids` (`membership: "snapshot"`), explicit five-dimension
+   `permissions`, `operations`, `purpose`, `expires_at`, and (for
+   `connected_share`) out-of-band verified `recipient_key_id` and
+   `recipient_key_version` pinned to `org_B`'s verified share public key
+   (Section 6.4.1).
+2. **Single-basis fail-closed blind relay:** All Section 0.1, 0.8, 5.4,
+   and 6.4 invariants apply verbatim. The Store holds ciphertext only
+   (`payload: null`), runs no server content search over Share records,
+   never receives `org_A` content keys or `org_B` recipient keys, and
+   records durable pre-disclosure Plane 2 `ExposureEvent` entries
+   (Section 5.7).
+3. **Independent recipient-org governance:** Once `org_B` verifies sender,
+   key version, grant, and binding and receives the `ShareDelivery`,
+   internal access inside `org_B` is governed solely by `org_B`'s own
+   `OrgMembership`, OU, and RBAC controls. Offboarding an `org_B` employee
+   immediately cuts off that employee inside `org_B` without exposing
+   `org_B`'s internal roster to `org_A`.
+
+#### 12.2.4 Promotion: personal memory to organization memory
+
+Promoting a personal record owned by an `individual` Principal (`usr_A`) to
+an `organization` Principal (`org_B`) MUST occur through one of two
+explicit paths. Unilateral employer seizure or silent promotion of personal
+records is PROHIBITED.
+
+1. **Path A — Grant-based promotion (shared access, personal ownership retained):**
+   - `usr_A` issues a standard Section 5.2 `DisclosureGrant` naming
+     `grantor_id: usr_A`, `subject_id: usr_A`, `recipient_id: org_B`,
+     `permissions.share: true`, explicit `scope.record_ids`, `purpose`, and
+     `expires_at`.
+   - `usr_A` remains `owner_id`, retains full `revoke_grant` and `forget`
+     authority, and (in Sealed or Share) client-re-encrypts selected
+     revisions to `org_B`'s pinned public key via Section 6.4
+     `ShareDelivery` without disclosing any personal DEK, KEK, or slot key.
+2. **Path B — Ownership transfer promotion (migration to `organization` Principal):**
+   - Requires **dual explicit authorization**: (a) authenticated consent by
+     the originating `individual` Principal (`usr_A`) naming exact
+     `record_id` values, AND (b) authenticated admission by an authorized
+     `org_B` representative holding write permission in the destination
+     OU/namespace.
+   - Because `owner_id` is immutable and authenticated inside `ams.aad/0.1`
+     (Sections 2.2 and 2.2.1), ownership transfer MUST NOT rewrite
+     `owner_id` in place. Instead, the authorized client MUST:
+     1. verify and decrypt the selected personal revision(s) locally (for
+        Sealed and Share);
+     2. allocate a fresh `record_id`, fresh `lineage_id`, `version: 1`,
+        `supersedes: null`, `owner_id: org_B`, destination `namespace`, and
+        applicable `retention_class`;
+     3. encrypt the payload under a fresh per-record DEK wrapped under
+        `org_B`'s profile-scoped Org KEK with `ams.aad/0.1` and
+        `ams.wrap_aad/0.1` bound to `owner_id: org_B` (consistent with
+        Section 0.7, personal DEKs, personal KEKs, and personal key slots
+        MUST NEVER be transferred to `org_B` or the Store);
+     4. set `provenance.source_type` to `"system_migration"` (or
+        `"user_explicit"` when submitted directly by the authoring
+        individual) and record an opaque transfer reference inside
+        encrypted `payload.provenance` (or envelope provenance in Assist)
+        without leaking unrelated personal lineage or metadata;
+     5. commit the new record via `org_B`-authorized `add` and emit
+        correlated audit records on both `usr_A`'s disclosure plane
+        (Section 5.7 `ExposureEvent`) and `org_B`'s Plane 1 Governance
+        Audit log (`ownership_transfer_approved`, Section 12.7).
+   - **Post-transfer boundary:** Ownership transfer creates an independent
+     `org_B`-owned lineage subject to `org_B`'s retention, legal hold, and
+     offboarding controls. The original `usr_A`-owned personal record MUST
+     NOT be automatically erased unless `usr_A` separately invokes
+     `forget` on their personal copy. If `usr_A` later departs `org_B`,
+     immediate offboarding cuts off `usr_A`'s access to the transferred
+     `org_B` record without affecting `usr_A`'s personal vault.
+
+### 12.3 Organization administration model (Google Workspace reference)
+
+Organizational governance follows a three-tier administrative model
+patterned after Google Workspace: **Super Admins**, **OU/scope-limited
+Delegated Admins**, and **Role-Based Access Control (RBAC)** with explicit
+separation of duties.
+
+#### 12.3.1 Organizational Units (OUs)
+
+Every `organization` Principal maintains a rooted tree of
+`OrganizationalUnit` objects (`ams.org_unit/0.1`) anchored at
+`Principal.root_ou_id`, with fields `ou_id`, `org_id`, `parent_ou_id`
+(`null` for root), `label_ref` (opaque identifier in Sealed/Share Store
+metadata; human-readable OU names MUST NOT leak sensitive structure to
+blind Stores), and `status` (`"active"` | `"archived"`). Every
+`OrgMembership`, organizational namespace assignment, and delegated
+administrator boundary binds to one or more OUs.
+
+#### 12.3.2 Administrative tiers and RBAC
+
+Every organizational privilege is granted through explicit `OrgRole`
+definitions (`ams.org_role/0.1`: `role_id`, `org_id`, `role_type`
+(`"predefined"` | `"custom"`), `privileges[]`, `allowed_scope_types`
+(`"org"` | `"ou"` | `"namespace"`)) bound to an active `OrgMembership`:
+
+1. **Super Admin (`super_admin`):**
+   - Holds org-wide administrative authority across all OUs, namespaces,
+     roles, policies, Assist opt-in, membership lifecycle, and grant
+     governance.
+   - An organization MUST maintain at least one active `super_admin` (at
+     least two RECOMMENDED); the Store MUST reject revoking or demoting the
+     last active `super_admin` (`INVALID_REQUEST`).
+   - **Cryptographic boundary:** Holding `super_admin` MUST NOT confer
+     unilateral decryption or unilateral recovery of `AMS-Sealed` or
+     `AMS-Connected-Share` content outside authorized key enrollment or an
+     M-of-N custodian quorum (Section 12.4).
+2. **Delegated Admin (`delegated_admin`):**
+   - Holds administrative privileges strictly bounded by an explicit
+     `OrgMembership.admin_scope` (`ou_ids[]`, `include_sub_ous`, and
+     optional `namespaces[]`).
+   - A `delegated_admin` MUST ONLY act on members, records, namespaces, or
+     grants within `admin_scope`. Any out-of-scope request MUST fail closed
+     (`GRANT_DENIED` or `NOT_FOUND`).
+   - A `delegated_admin` MUST NOT grant or assign privileges exceeding
+     their own, expand their own `admin_scope`, modify `super_admin`
+     memberships, or alter org-wide recovery or audit policies.
+3. **Role-Based Permissions (RBAC) — normative predefined roles:**
+
+| Predefined Role | Scope | Permitted Capabilities | Explicit Restrictions (Separation of Duties) |
+| :--- | :--- | :--- | :--- |
+| `super_admin` | Org-wide | Full org governance: OUs, roles, memberships, org policies and locked policy floors (Section 12.8.6), Assist opt-in, org-wide grant governance, M-of-N recovery policy setup. | MUST NOT modify/delete audit logs; MUST NOT unilaterally hold $\ge M$ recovery shares or bypass Sealed/Share blindness; MUST NOT disable mandatory Section 0 / audit invariants. |
+| `delegated_ou_admin` | Assigned `admin_scope` (OUs / namespaces) | Member onboarding/offboarding, scoped role assignment (subset of own privileges), scoped namespace and grant management, tightening scoped `access`/`write`/`logging` policies within assigned OUs (Section 12.8.6). | MUST NOT act outside `admin_scope`, touch `super_admin`, weaken org-wide `locked_floor` policies, alter org-wide master KEK/recovery policy, or escalate scope. |
+| `security_key_admin` | Org-wide or assigned OU scope | Key-slot lifecycle orchestration, routine KEK rotation (`rewrap_dek`), compromise remediation (Section 11.6), rotation-ceiling monitoring, `access`/`write` security policy management within scope (Section 12.8.6). | MUST NOT unilaterally hold $\ge M$ recovery shares, alter audit logs, relax retention minimums, or release legal holds. |
+| `key_custodian` | Assigned recovery group(s) | Holds at most one share of an M-of-N `org_recovery_share` group and participates in audited threshold recovery ceremonies. | MUST NOT hold $\ge M$ shares; MUST NOT modify org policies; separated from routine day-to-day Store administration. |
+| `compliance_legal_admin` | Org-wide or assigned OU scope | Configures `retention` and `logging` policies (Section 12.8.6), configures `retention_class` schedules, places/releases `LegalHold` overlays, reviews and resolves `conflict_pending` `forget` requests (Section 12.6). | Does NOT automatically obtain Sealed/Share decryption keys; MUST NOT weaken access security baselines or alter audit logs. |
+| `audit_reviewer` | Org-wide or assigned OU scope | Read-only inspection of Plane 1 Governance Audit and Plane 2 Exposure Audit trails within assigned scope. | MUST NOT mutate records, grants, memberships, roles, keys, holds, or audit logs; MUST NOT decrypt Sealed/Share record payloads. |
+| `member` | Assigned OU / namespaces | Ordinary creation, reading, updating, and authorized sharing of org-owned records within assigned OU/namespace role permissions. | No administrative, org-wide policy, key-rotation, or legal-hold privileges. |
+
+Custom roles (`role_type: "custom"`) MAY compose subsets of privileges
+above, provided they NEVER violate the Separation of Duties invariants:
+(a) NO role — including `super_admin` and `store_provider` — may modify or
+delete audit logs; (b) NO single individual or role may unilaterally hold
+$\ge M$ recovery shares in Sealed or Share; and (c) legal-hold conflict
+resolution MUST remain auditable on Plane 1.
+
+### 12.4 Organization key management, M-of-N recovery, and responsibility matrix
+
+Organizational vaults on `AMS-Sealed` and `AMS-Connected-Share` extend the
+Section 11 three-tier envelope encryption hierarchy to `organization`
+Principals while strictly preserving provider-blindness (Sections 6.3, 6.4,
+6.6.1, and 6.9).
+
+#### 12.4.1 Organization Master Key (Org KEK) and Key Slots
+
+1. **Per-record DEK (`dek_id`):** Identical to Section 11.1 — every
+   org-owned revision uses a fresh 256-bit CSPRNG DEK wrapped into
+   `sealed_payload.wrapped_dek` with `ams.wrap_aad/0.1` bound to
+   `owner_id = org_id`.
+2. **Organization Master Key (`Org KEK`, `kek_id`):** A 256-bit symmetric
+   wrapping key strictly isolated by `(org_id, service_level)` — and
+   OPTIONALLY partitioned per OU `(org_id, ou_id, service_level)` when OU
+   cryptographic isolation is enabled so a `delegated_ou_admin` or OU
+   member can unwrap only DEKs in their assigned OU. `sealed` Org KEKs,
+   `connected_share` Org KEKs, `connected_assist` encryption keys, and all
+   `individual` Principal KEKs MUST remain strictly isolated.
+3. **Multi-member concurrent wrap nonce safety (Sections 0.4 and 11.3):**
+   Because multiple members and devices concurrently wrap DEKs under one
+   Org KEK, implementations MUST enforce cross-member nonce uniqueness per
+   actual Org KEK material via per-member/per-device slot nonce prefix
+   partitioning with a durable monotonic counter, OR 96-bit CSPRNG nonces
+   paired with a mandatory aggregate rotation ceiling across all members
+   (MUST rotate before $2^{32}$ total wrappings under one Org KEK; SHOULD
+   rotate at or before $2^{30}$ wrappings).
+4. **Member device key slots:** Active members unlock the applicable
+   Org/OU KEK through individual `device` `KeySlot` objects bound to
+   `(owner_id: org_id, service_level, device_id)` and tracked against
+   `membership_id` so offboarding revokes all of a departing member's slots
+   atomically (Section 12.2.2).
+
+#### 12.4.2 M-of-N Threshold Recovery Slots
+
+For `organization` Principals on `AMS-Sealed` and `AMS-Connected-Share`,
+recovery of an Organization Master Key MUST use M-of-N threshold recovery
+slots (`slot_type: "org_recovery_share"`):
+
+1. **Quorum invariant ($M \ge 2$):** An organizational recovery group MUST
+   enforce $2 \le M \le N$ (e.g., 2-of-3 or 3-of-5) so no single
+   compromised administrator can unilaterally reconstruct the Org KEK and
+   no single unavailable custodian can cause permanent organizational
+   lockout.
+2. **Distinct custodians:** Each of the $N$ shares MUST be wrapped into its
+   own `org_recovery_share` `KeySlot` assigned to a distinct authenticated
+   `custodian_id` (an `individual` Principal holding the `key_custodian`
+   role, or an organization-controlled HSM outside Store provider control).
+   No single individual or service MAY hold $\ge M$ shares.
+3. **Zero provider quorum (Sealed & Share):** Consistent with
+   Sections 6.3.1, 6.9, and 11.5.2, the Store provider MUST hold strictly
+   fewer than $M$ shares (**0 shares RECOMMENDED**) and MUST NOT be able to
+   reconstruct the Org KEK through password reset, IdP/SSO account
+   recovery, administrative override, or provider-controlled key escrow.
+4. **Recovery share slot fields and AAD (`ams.org_slot_aad/0.1`):** An
+   `org_recovery_share` `KeySlot` carries all Section 11.5 `KeySlot` fields
+   (with `slot_type: "org_recovery_share"`, `device_id: null`, and
+   `aad_version: "ams.org_slot_aad/0.1"`) plus required recovery-group
+   metadata: `recovery_group_id` (opaque group identifier),
+   `threshold_m` (integer $\ge 2$), `total_shares_n` (integer $\ge M$),
+   `share_index` (integer in $1..N$), and `custodian_id` (assigned
+   custodian Principal ID). The wrapped share is stored in `wrapped_kek`
+   and authenticated with `JCS` of:
+   ```text
+   {
+     "aad_version": "ams.org_slot_aad/0.1",
+     "alg": "<slot.alg>",
+     "custodian_id": "<slot.custodian_id>",
+     "kek_id": "<slot.kek_id>",
+     "owner_id": "<slot.owner_id>",
+     "recovery_group_id": "<slot.recovery_group_id>",
+     "service_level": "<slot.service_level>",
+     "share_index": <slot.share_index (integer)>,
+     "slot_id": "<slot.slot_id>",
+     "slot_type": "org_recovery_share",
+     "slot_version": <slot.slot_version (integer)>,
+     "threshold_m": <slot.threshold_m (integer)>,
+     "total_shares_n": <slot.total_shares_n (integer)>
+   }
+   ```
+5. **Audited recovery ceremony and custodian rotation:** Reconstructing an
+   Org KEK requires $M$ distinct authenticated custodians approving and
+   contributing their shares within a bounded ceremony window inside an
+   organization-controlled client or HSM outside Store visibility. The
+   Store MUST emit Plane 1 Governance Audit entries (`m_of_n_recovery_initiated`
+   and `m_of_n_recovery_completed`) recording `recovery_group_id`,
+   participating `custodian_id`s, and `correlation_id`. When a custodian
+   departs or a share is compromised, revoke that share slot immediately;
+   if fewer than $M$ shares were exposed and destruction of the departed
+   share is verified, re-share or rotate the Org KEK under Section 11.4,
+   and if $\ge M$ shares or the Org KEK may have been exposed, execute
+   Section 11.6 DEK replacement and payload re-encryption.
+
+#### 12.4.3 Admin-level key permission responsibility matrix
+
+The following matrix is normative for `organization` Principals and
+defines who holds authority over key rotation, compromise remediation,
+member slot lifecycle, M-of-N recovery, and key escrow:
+
+| Role / Actor | Routine Org KEK Rotation (`rewrap_dek`) | Compromise Remediation (DEK Replace + Re-encrypt, §11.6) | Member Device Slot Enroll / Offboard Revoke | M-of-N Recovery Setup ($M, N$, Custodian Assignment) | M-of-N Recovery Execution (Reconstruct Org KEK) | Key Escrow / Provider-Assisted Recovery |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`super_admin`** | Authorized (Org-wide; orchestrates or executes if key-enrolled) | Authorized (Org-wide; MUST trigger §11.6, cannot downgrade to re-wrap) | Authorized (Org-wide, including emergency offboarding) | Authorized (sets $M \ge 2, N$, assigns distinct custodians; MUST NOT assign $\ge M$ shares to one actor) | Initiator / co-approver; MAY hold at most 1 share if designated as custodian; CANNOT reconstruct alone | **PROHIBITED** in Sealed & Share; MAY configure disclosed, isolated recovery policy in `Connected-Assist` ONLY |
+| **`delegated_admin` (OU/scope-limited)** | OU-scoped KEK ONLY (if delegated AND OU is cryptographically isolated); PROHIBITED on org-wide KEK | OU-scoped ONLY (within `admin_scope`; MUST escalate org-wide compromise) | Authorized within assigned `admin_scope` OUs ONLY (cannot modify `super_admin` or other OUs) | **PROHIBITED** | **PROHIBITED** (unless independently assigned 1 share of an OU-scoped recovery group; max 1 share) | **PROHIBITED** across all profiles |
+| **`security_key_admin` (RBAC)** | Authorized (assigned scope; primary executor of §11.4 and rotation ceilings) | Authorized (assigned scope; primary executor of §11.6) | Authorized (assigned scope) | Co-authorized with `super_admin` policy approval; MUST NOT hold $\ge M$ shares | Orchestrator / max 1 share; CANNOT reconstruct without $M$ distinct custodians | **PROHIBITED** in Sealed & Share; Assist-only if explicitly authorized by `super_admin` policy |
+| **`key_custodian` (RBAC)** | Re-wraps own share slot only upon KEK rotation | Revokes compromised share and enrolls fresh share for `KEK_new` | **PROHIBITED** | Accepts 1 assigned share per recovery group | **Required quorum participant** ($M$ of $N$ distinct custodians) | **PROHIBITED** (custodian shares are org-controlled, not provider escrow) |
+| **`compliance_legal_admin` (RBAC)** | **PROHIBITED** | **PROHIBITED** (receives incident audit visibility only) | **PROHIBITED** (MAY place `LegalHold` before/during offboarding without unwrapping keys) | **PROHIBITED** (read-only compliance audit) | **PROHIBITED** by default (MAY formally request legal-discovery ceremony, still requiring $M$ distinct custodians + Plane 1 audit) | **PROHIBITED** in Sealed & Share; Assist-only under documented legal process + §5.1/§5.7 audit |
+| **`audit_reviewer` (RBAC)** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** (read-only audit visibility only) |
+| **`member`** | **PROHIBITED** (client adopts `KEK_new` for new writes) | **PROHIBITED** (MAY report lost/compromised device to trigger §11.6) | Own-device self-revocation ONLY (enrollment requires admin/policy approval) | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** |
+| **`store_provider` (Memory Provider)** | Blind structural/CAS validation ONLY on `rewrap_dek`; never sees plaintext DEK/KEK | Blind tombstone and `forget` propagation ONLY; never decrypts | Enforces org-authorized revocation and destroys Store-held `wrapped_kek`; cannot unilaterally enroll slots | Opaque ciphertext storage ONLY; MUST hold $< M$ shares (0 shares RECOMMENDED in Sealed/Share) | **PROHIBITED** in Sealed & Share | **STRICTLY PROHIBITED** in Sealed & Share (§6.9); permitted in `Connected-Assist` ONLY with explicit `super_admin` disclosure, strict isolation from Sealed/Share, and Plane 1 + Plane 2 audit |
+
+### 12.5 Retention classification (`retention_class`)
+
+`MemoryRecord.retention_class` (Section 2.2) is an OPTIONAL immutable
+per-revision envelope field that declares minimum preservation rules
+enforced without requiring the Store to decrypt Sealed or Share payloads:
+
+| Value | Semantics |
+| :--- | :--- |
+| `"ephemeral"` | Short-lived operational record. MUST carry a non-null `expires_at`; eligible for automatic expiration and immediate `forget` unless overlaid by an active `LegalHold`. |
+| `"standard"` | Default when `retention_class` is omitted. Ordinary lifecycle governed by Principal `forget` and optional `expires_at`. |
+| `"regulated"` | Bound to an organizational or regulatory minimum retention period (`policy_ref` / Retention Policy schedule, Section 12.8.4). Calling `forget` before the minimum retention period expires MUST trigger `conflict_pending` (Section 12.6). |
+| `"permanent"` | Archival or permanent organizational record. Calling `forget` MUST trigger `conflict_pending` requiring explicit legal/compliance authorization before erasure. |
+| Reverse-DNS / opaque policy ID | Extension identifier (e.g., `"ret_01J..."` or `"org.example.finra-6y"`) mapped to an organization's retention schedule. |
+
+Normative rules for `retention_class`:
+
+1. **Metadata minimization in Sealed and Share:** Individual vaults SHOULD
+   omit `retention_class` when `"standard"`. Organizational vaults in
+   `sealed` or `connected_share` MUST omit `"standard"` or use only the
+   coarse standardized enum values or opaque policy IDs (`ret_...`) so
+   specific regulatory regimes or legal matters are not leaked in plaintext
+   envelope metadata (Section 2.1).
+2. **Integrity boundary in v0.1:** To preserve backward compatibility with
+   the 12-field `ams.aad/0.1` payload AAD (Section 2.2.1),
+   `retention_class` is outside `ams.aad/0.1` in v0.1. The Store MUST
+   enforce `retention_class` immutability per revision and log every
+   retention-policy binding and override in Plane 1 Governance Audit
+   (Section 12.7). Clients requiring end-to-end cryptographic verification
+   of retention class MAY mirror `retention_class` inside encrypted
+   `payload.structured`.
+3. **Portability:** `ams.export/0.1` MUST preserve `retention_class`
+   verbatim on `records[]`. Importing a `"regulated"` or `"permanent"`
+   record into a destination Store that cannot enforce retention
+   classification MUST fail closed with a `blocking: true` loss-report
+   entry (`unsupported_security_constraint`, Section 7.4).
+
+### 12.6 Legal Hold and `forget` conflict resolution (`conflict_pending`)
+
+#### 12.6.1 LegalHold overlay
+
+A `LegalHold` (`ams.legal_hold/0.1`) is an immutable-record-preserving
+governance overlay placed by `compliance_legal_admin` over `organization`-owned
+records without altering committed `MemoryRecord` fields, `content_hash`,
+or `ams.aad/0.1`:
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | string | `REQUIRED` | MUST be `"ams.legal_hold/0.1"`. |
+| `hold_id` | string | `REQUIRED` | Globally unique opaque hold identifier. |
+| `org_id` | string | `REQUIRED` | Owning `organization` Principal ID. A hold MUST NOT cover `individual`-owned personal records. |
+| `status` | string | `REQUIRED` | `"active"` or `"released"`. |
+| `scope` | object | `REQUIRED` | Nonempty selector naming one or more of `record_ids`, `lineage_ids`, `namespaces`, `ou_ids`, or `member_ids` (covering org-owned records authored by or scoped to that member). |
+| `issued_by` | string | `REQUIRED` | Authenticated `compliance_legal_admin` actor ID. |
+| `issued_at` | string (RFC 3339) | `REQUIRED` | UTC timestamp when the hold became effective. |
+| `released_at` | string (RFC 3339) \| null | `REQUIRED` | UTC release timestamp, or `null` while active. |
+| `reason_ref` | string | `REQUIRED` | Opaque reference to legal matter or compliance order (MUST NOT expose plaintext case names in Sealed/Share Store metadata). |
+
+#### 12.6.2 Conflict semantics (`conflict_pending`) and legal review workflow
+
+When an authorized `forget(request_id, record_id)` targets a record (or a
+derived artifact) covered by an active `LegalHold` OR an unexpired
+`"regulated"` / `"permanent"` retention lock, the Store MUST NOT silently
+destroy the record (spoliation) and MUST NOT silently ignore the `forget`
+request while leaving the record operationally active. Instead, it MUST
+execute the following fail-safe procedure:
+
+1. **Immediate operational suppression (quarantine):** Atomically block all
+   ordinary operational `get`, `search`, `explain`, Assist processing,
+   indexing, caching, and non-legal `DisclosureGrant` deliveries for the
+   target record and affected operational derivatives. Preserve the
+   immutable primary revision (and required legal-hold evidence) strictly
+   in legal-hold quarantine without destroying ciphertext or keys.
+2. **Transition to `conflict_pending` (Section 4.8 vocabulary):**
+   - Set the affected `results[]` category disposition to
+     `"conflict_pending"`, including a machine-readable `reason_code`
+     (`"legal_hold_conflict"` or `"retention_policy_conflict"`), an opaque
+     `conflict_review_id`, and (to authorized org/legal callers only) an
+     opaque `hold_ref` or `retention_policy_ref`.
+   - Set the Section 4.8.1 aggregate report `status` to
+     `"conflict_pending"`.
+   - Emit a mandatory Plane 1 Governance Audit event
+     (`forget_conflict_opened`, Section 12.7) linking `request_id`,
+     `record_id`, `conflict_review_id`, and `hold_id`.
+   - Consistent with Section 4.8.1, the Store MUST NOT report `completed`,
+     `deleted`, or `crypto_erased` while `conflict_pending` is unresolved.
+3. **Legal/Compliance review (`resolve_forget_conflict`):** Exclusively
+   authorized `compliance_legal_admin` (or documented dual-control legal
+   authority) resolves `conflict_review_id` via one of two deterministic
+   outcomes, emitting a Plane 1 `forget_conflict_resolved` audit event:
+   - **`approve_forget` (hold lifted or record exempted):** Remove the hold
+     or retention block on the target, immediately execute full Section 4
+     deletion/cryptographic erasure and transitive derived-data
+     propagation, and transition the report from `conflict_pending` →
+     `in_progress` → `completed` (or `partial` if deferred backups or
+     unverified controlled copies remain).
+   - **`uphold_hold` (preservation required):** Keep the record strictly
+     quarantined from operational use and Assist processing, transition the
+     category disposition from `conflict_pending` to `deferred` (with
+     `retention_policy_ref: hold_ref` and `reason_code: "legal_hold_upheld"`),
+     and transition aggregate report status to `partial` (NEVER
+     `completed`). Retain the pending `forget` obligation durably so that
+     when `release_legal_hold` later releases the hold (or the minimum
+     retention period expires), full Section 4 deletion and propagation MUST
+     automatically resume and complete without requiring a duplicate
+     request.
+4. **Individual Principal safeguard:** A Store MUST NOT allow an
+   `organization` Principal to impose a `LegalHold` on an `individual`
+   Principal's personally owned records. If a lawful jurisdiction-mandated
+   preservation order applies to an individual record, the Store MUST
+   surface `conflict_pending` honestly (unless legally prohibited from
+   notification, in which case conformance claims MUST disclose that legal
+   compulsion sits outside verifiable technical guarantees per
+   Section 8.10) and MUST NEVER falsely report `completed` or `deleted`
+   while retaining the record.
+
+### 12.7 Dual-Plane Audit Logging
+
+Organizational deployments MUST separate append-only, tamper-evident audit
+logging into two distinct planes so governance accountability never mixes
+with or leaks record-level exposure semantics:
+
+| Dimension | Plane 1: Governance / Control Plane Audit (`GovernanceAuditEvent`) | Plane 2: Data Access / Disclosure Plane Audit (`ExposureEvent`, Section 5.7) |
+| :--- | :--- | :--- |
+| **Schema** | `ams.governance_audit/0.1` (`event_id`, `occurred_at`, `org_id`, `ou_id`, `actor_id`, `actor_roles[]`, `action`, `target_type`, `target_id`, `outcome`, `correlation_id`, optional `reason_code`, optional `prev_event_hash`). | Section 5.7 `ExposureEvent` (paired pre-action `authorized` attempt + distinct outcome event with shared `attempt_id`, plus optional `correlation_id`). |
+| **Covered events** | `org_created`, `ou_changed`, `membership_granted`, `membership_suspended`, `membership_revoked`, `role_assigned`, `role_revoked`, `admin_scope_changed`, `assist_opt_in_changed`, `grant_issued`, `grant_revoked`, `key_slot_enrolled`, `key_slot_revoked`, `kek_rotated`, `compromise_remediation_started`, `m_of_n_recovery_initiated`, `m_of_n_recovery_completed`, `policy_created`, `policy_updated`, `policy_revoked`, `taint_write_approval_recorded`, `retention_policy_changed`, `legal_hold_placed`, `legal_hold_released`, `forget_conflict_opened`, `forget_conflict_resolved`, `ownership_transfer_approved`. | Every non-Principal or delegated `get`, `search`, `explain`, intra-org or cross-org `disclose` (`ShareDelivery`), promotion export/transfer, provider plaintext Assist execution, and policy-configured read-to-write taint correlation / access-denial events (Section 12.8.5). |
+| **Durability & fail-closed** | MUST commit durably and atomically with (or immediately prior to) the governance state transition; audit write failure MUST fail the governance mutation closed. | MUST durably append an `authorized` attempt BEFORE disclosure or plaintext execution (Sections 0.9 and 5.7); failure to persist MUST block the action. |
+| **Content minimization** | MUST NOT contain memory payloads, ciphertext bodies, embeddings, DEKs, KEKs, recovery shares, or private keys. Uses opaque identifiers in Sealed and Share. | MUST NOT contain memory plaintext, embeddings, decrypted payloads, access tokens, or keys (Section 5.8). In Sealed/Share, MUST NOT leak semantic relationships to the Store; optional org-encrypted detail payload MAY be attached for org-authorized `audit_reviewer` inspection. |
+| **Immutability** | Append-only and tamper-evident (hash-chained or WORM-backed RECOMMENDED). NO role — including `super_admin` and `store_provider` — MAY modify or delete entries prior to disclosed retention expiry. | Append-only and tamper-evident (Section 5.8). Surviving `forget` retains minimal non-reconstructive identifiers per disclosed retention policy; NO role may modify or delete past events. |
+| **Read visibility** | Readable by `audit_reviewer`, `compliance_legal_admin`, `super_admin`, and (strictly scoped to `admin_scope`) `delegated_admin`. Confers NO record decryption capability. | Org-wide trail readable by authorized `audit_reviewer`, `compliance_legal_admin`, and `super_admin` (OU-scoped for `delegated_admin`); external grantees see ONLY their own grant's events per Section 3.6. |
+
+Normative cross-plane rules:
+
+1. **Cross-plane correlation:** Any workflow spanning governance and data
+   exposure — including ownership transfer (Section 12.2.4), cross-org
+   grant issuance and relay (Section 12.2.3), M-of-N recovery followed by
+   authorized access (Section 12.4.2), `forget` hitting a `LegalHold`
+   (Section 12.6), and tainted-session cross-principal write approvals or
+   read-to-write correlation (Section 12.8.5) — MUST record a shared opaque
+   `correlation_id` in both the Plane 1 `GovernanceAuditEvent` and the
+   corresponding Plane 2 `ExposureEvent` (or `forget` report) without
+   merging the two logs.
+2. **Portability:** An `organization` Principal's `ams.export/0.1` document
+   MAY declare `"governance_audit"` and `"org_policies"` in
+   `manifest.capabilities` and carry top-level `governance_audit_events`
+   and `org_policies` arrays preserving Plane 1 history and active policy
+   definitions separately from `exposure_events`.
+
+### 12.8 Organizational Policy Framework
+
+Organizations require fine-grained, independently configurable controls
+over conditional access, cross-principal contamination, retention
+schedules, and audit granularity. AMS defines a modular, per-organization
+**Policy Framework (`OrgPolicy`, `ams.org_policy/0.1`)** that supports
+multiple distinct policy types — **Access Policy**, **Write Policy**,
+**Retention Policy**, **Logging Policy**, and extensible reverse-DNS
+policy types — configured per organization and scoped across OUs or
+namespaces.
+
+Every rule in this section strictly preserves all ten Section 0
+invariants: policies **only constrain** and MUST NEVER weaken or bypass
+blind `Connected-Share` relays (Section 0.1), Principal-only mutations
+(Section 0.2), complete Assist authorization (Section 0.3), key-scoped
+nonce uniqueness (Section 0.4), anti-resurrection across idempotent
+replays and imports (Sections 0.5 and 0.6), client-side profile
+re-encryption (Section 0.7), single-basis fail-closed record-level grant
+evaluation (Section 0.8), mandatory pre-disclosure durable exposure
+recording (Section 0.9), or the Section 4.8 forget report vocabulary
+(Section 0.10).
+
+#### 12.8.1 Policy model, extensibility, and per-organization configuration
+
+Each `organization` Principal maintains its own independent set of
+`OrgPolicy` (`ams.org_policy/0.1`) objects (referenced collectively via
+`Principal.policy_ref` and scoped to org-wide, OU, or namespace
+boundaries):
+
+| Field | Type | Requirement | Description |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | string | `REQUIRED` | MUST be `"ams.org_policy/0.1"`. |
+| `policy_id` | string | `REQUIRED` | Globally unique opaque policy identifier (`[A-Za-z0-9._:-]`, 1–128 chars). |
+| `org_id` | string | `REQUIRED` | Owning `organization` Principal ID. Policies are strictly per-organization and never confer direct ownership or mutation authority over an `individual` Principal's personal vault. |
+| `policy_type` | string | `REQUIRED` | Policy category: `"access"`, `"write"`, `"retention"`, `"logging"`, or a reverse-DNS extension (e.g., `"org.example.geo_fence"`). Immutable for a given `policy_id`. |
+| `policy_version` | integer | `REQUIRED` | Monotonically increasing positive integer (`>= 1`). Committed active policy versions are immutable; updates publish `policy_version + 1`. |
+| `scope` | object | `REQUIRED` | Target administrative scope: `scope_type` (`"org"` \| `"ou"` \| `"namespace"`), optional `ou_ids[]`, `include_sub_ous` (boolean), and optional `namespaces[]`. |
+| `status` | string | `REQUIRED` | `"active"`, `"suspended"`, or `"revoked"`. |
+| `enforcement` | string | `REQUIRED` | `"mandatory"` (default; fail-closed) or `"advisory"` (log-only; MUST NOT weaken any mandatory policy or Section 0 invariant). |
+| `locked_floor` | boolean | `REQUIRED` | When `true`, lower administrative tiers (`delegated_ou_admin`, child OU policies) MUST NOT relax or override any constraint established by this policy. |
+| `rules` | object | `REQUIRED` | Policy-type-specific rule payload defined in Sections 12.8.2–12.8.5 (or extension specification). |
+| `updated_by` | string | `REQUIRED` | Opaque authenticated actor ID of the org administrator who committed this version. |
+| `created_at` | string (RFC 3339) | `REQUIRED` | UTC timestamp when `policy_id` was first created. |
+| `updated_at` | string (RFC 3339) | `REQUIRED` | UTC timestamp when this `policy_version` was committed. |
+| `effective_at` | string (RFC 3339) | `REQUIRED` | UTC timestamp from which this `policy_version` is enforceable. |
+| `revoked_at` | string (RFC 3339) \| null | `REQUIRED` | UTC revocation timestamp, or `null` while not revoked. |
+
+Normative policy lifecycle, inheritance, and composition rules:
+
+1. **Per-organization isolation:** Each `organization` Principal configures
+   its own policy set independently. Policies of `org_A` MUST NOT alter
+   internal rules of `org_B` (except through explicit session taint
+   composition when a single client session reads memory from both
+   organizations, Section 12.8.3).
+2. **Extensibility and fail-closed unknown rules (Section 0.8):**
+   Implementations MUST recognize the four core policy types (`"access"`,
+   `"write"`, `"retention"`, `"logging"`). When an enforcer encounters an
+   unknown `policy_type` or an unrecognized condition key inside `rules` on
+   a policy with `enforcement: "mandatory"`, it MUST fail closed and deny
+   the covered operation (and reject activation during `import` with
+   `unsupported_security_constraint`, `blocking: true` per Section 7.2).
+3. **Hierarchical tightening and strictest-wins composition:** Child OU or
+   namespace policies MAY tighten (narrow) parent or org-wide policies and
+   MUST NOT weaken any constraint from a parent policy marked
+   `locked_floor: true` (reject with `POLICY_FLOOR_VIOLATION`). When
+   multiple active policies of the same `policy_type` apply to one request
+   or record, the enforcer MUST apply deterministic **strictest-wins**
+   composition:
+   - `access`: logical conjunction (intersection of allowed IP CIDRs; union
+     of required VPN, profile, and device posture requirements).
+   - `write`: strictest cross-principal write mode precedence
+     (`"deny" > "require_approval" > "audit_only"`).
+   - `retention`: maximum `min_retention_days` and minimum
+     `max_retention_days`; any policy commit or overlapping combination
+     where `min_retention_days > max_retention_days` MUST be rejected at
+     commit time (`INVALID_REQUEST`) or fail closed on evaluation.
+   - `logging`: union of required correlation scopes, highest capture
+     granularity, and longest minimum audit retention period.
+4. **Principal-only operations and anti-resurrection (Sections 0.2, 0.5, 0.6):**
+   Policy management operations (`create_policy`, `update_policy`,
+   `get_policy`, `list_policies`, `revoke_policy`) are Principal-only and
+   require an authenticated org administrator authorized for both the
+   `policy_type` and `scope` (Section 12.8.6). A `DisclosureGrant` MUST NOT
+   authorize any policy mutation. Revoking a policy MUST record a durable
+   `"org_policy"` revocation advancing `(source_store_id, org_id)`
+   `deletion_epoch` (Section 7.1) so stale backups or imports cannot
+   resurrect revoked policy versions. Every policy creation, update,
+   suspension, or revocation MUST commit an atomic Plane 1
+   `GovernanceAuditEvent` (`policy_created`, `policy_updated`,
+   `policy_revoked`); audit commit failure MUST fail the mutation closed.
+5. **Metadata minimization in Sealed and Share (Section 0.1):** Policy
+   objects stored by a blind Store MUST use opaque `policy_id`, `org_id`,
+   `ou_id`, and `namespaces` values and MUST NOT embed memory payloads,
+   decrypted excerpts, or sensitive project names.
+
+#### 12.8.2 Access Policy (`policy_type: "access"`) — Grant-integrated conditional access
+
+An Access Policy defines contextual network and device prerequisites that
+MUST be satisfied before organizational memory may be accessed, searched,
+disclosed, or processed:
+
+| Rule Field | Type | Description |
+| :--- | :--- | :--- |
+| `ip_allowlist` | array\<string\> \| null | Allowed IPv4/IPv6 CIDR blocks (e.g., `["198.51.100.0/24", "2001:db8:corp::/48"]`). Evaluated solely against Store-verified peer network identity — NEVER unverified client-supplied headers. `null` imposes no IP CIDR restriction. |
+| `vpn_required` | boolean | When `true`, requires verified corporate VPN or private-network ingress matching optional `allowed_vpn_gateways[]` or `network_attestation_ref`. |
+| `allowed_vpn_gateways` | array\<string\> | Optional list of opaque verified VPN gateway or private-link identifiers required when `vpn_required: true`. |
+| `device_conditions` | object | Optional device posture requirements: `managed_device_required` (boolean), `enrolled_key_slot_required` (boolean — binding the caller to an active org `device` `KeySlot`, Section 12.4.1), `attestation_levels[]` (e.g., `"hardware_tpm"`, `"mdm_verified"`), `min_posture_tier` (opaque tier ID), and `taint_enforcing_client_required` (boolean — requires client/host PEP attestation of Write Policy taint tracking before releasing org memory). |
+| `allowed_profiles` | array\<string\> | Optional subset of `["sealed", "connected_share", "connected_assist"]` permitted within the policy scope. |
+| `apply_to` | array\<string\> | Operations or caller classes covered (defaults to `["member_access", "grant_evaluation", "admin_access"]`). |
+
+Normative Access Policy and Section 5.4 grant-evaluation integration rules:
+
+1. **Conjunctive evaluation inside Section 5.4 (Section 0.8 alignment):**
+   Every Section 5.4 `DisclosureGrant` evaluation (and every organizational
+   member `get`, `search`, `explain`, `add`, `update`, `export`, Assist
+   execution, cursor pagination step, and idempotent replay under
+   Section 0.5) where the subject or grantor is an `organization` Principal
+   MUST evaluate all applicable active Access Policies conjunctively with
+   the single selected `DisclosureGrant` (or active `OrgMembership` +
+   `OrgRole`).
+2. **Restrict-only invariant:** Passing an Access Policy MUST NEVER
+   substitute for a `DisclosureGrant`, combine multiple grants, expand
+   record-level scope, or relax `OrgMembership`/`OrgRole` checks. One
+   grant still MUST authorize the whole delegated request (Section 0.8).
+3. **Fail-closed context verification:** All evaluated signals (peer IP,
+   VPN gateway attestation, device posture, enrolled `KeySlot` proof, PEP
+   taint-enforcement attestation) MUST come from cryptographically or
+   transport-verified context supplied by the Store or binding. If any
+   required signal is absent, expired, spoofed/unverifiable, or fails the
+   policy predicate — or if an active mandatory rule is unrecognized — the
+   enforcer MUST deny access fail-closed (`POLICY_DENIED` or `GRANT_DENIED`,
+   preserving Section 3.1 existence-hiding `NOT_FOUND` on record lookups)
+   and emit a denial audit record per Logging Policy.
+4. **Re-evaluation at every boundary:** Active Access Policies MUST be
+   re-evaluated at request admission, job start, every `search` cursor
+   page, every idempotent replay (Section 0.5), and immediately before
+   disclosure or persistent commit. Tightening an IP allowlist or revoking
+   device trust MUST immediately block active cursors and replays.
+
+#### 12.8.3 Write Policy (`policy_type: "write"`) — Session taint labels and cross-contamination control
+
+When an agent runtime or user client accesses `organization`-owned memory
+and also holds access to an `individual` Principal's personal vault (or
+another organization's vault) within the same session, organizational data
+can cross-contaminate personal memory through agent summaries, inferred
+facts, or tool writes. Write Policy establishes deterministic **session
+taint labeling** and organization-selectable cross-principal write
+controls:
+
+1. **Session Taint Label (`ams.taint_label/0.1`):** Whenever a client,
+   host runtime, agent plugin, or session-bound Store reads, searches,
+   decrypts, or receives `organization`-owned memory (`owner_id = org_id`)
+   within a session or execution context (`session_id` / `execution_id`),
+   the Policy Enforcement Point (PEP) MUST attach an immutable, sticky
+   `SessionTaintLabel` to that execution context:
+
+   | Field | Type | Requirement | Description |
+   | :--- | :--- | :--- | :--- |
+   | `schema_version` | string | `REQUIRED` | MUST be `"ams.taint_label/0.1"`. |
+   | `taint_id` | string | `REQUIRED` | Globally unique opaque taint instance identifier. |
+   | `session_id` | string | `REQUIRED` | Opaque identifier of the active client/agent session or execution context. |
+   | `source_org_id` | string | `REQUIRED` | Opaque `principal_id` of the `organization` Principal whose memory was read. |
+   | `source_ou_id` | string \| null | `REQUIRED` | Opaque OU identifier of the accessed scope, or `null`. |
+   | `source_policy_id` | string | `REQUIRED` | Active Write Policy `policy_id` governing this taint label. |
+   | `source_policy_version` | integer | `REQUIRED` | Active `policy_version` at read time. |
+   | `sensitivity_tier` | string \| null | `OPTIONAL` | Coarse/opaque sensitivity tier (`"standard"`, `"confidential"`, `"restricted"`, or opaque ID). |
+   | `tainted_at` | string (RFC 3339) | `REQUIRED` | UTC timestamp when taint was attached. |
+   | `taint_chain_ref` | string | `REQUIRED` | Opaque correlation handle linking back to the originating Plane 2 read `ExposureEvent` `attempt_id`(s) without embedding plaintext content. |
+
+2. **Sticky monotonicity and propagation:** A `SessionTaintLabel` is
+   **sticky and monotonic** for the lifetime of the session/execution
+   context and MUST propagate to any child execution context, subagent
+   invocation, or tool call spawned with context derived from the tainted
+   session. Subsequent reads of non-org memory, prompt instructions, or
+   agent self-assertions MUST NOT strip or downgrade an active taint label.
+   Taint ends ONLY upon starting a fresh, isolated execution context with
+   zero carried-over org context (or an explicit policy-authorized
+   declassification logged on Plane 1). In Sealed and Share, taint labels
+   MUST carry opaque identifiers only — never plaintext memory content or
+   human-readable project names.
+3. **Configurable cross-principal write modes:** Each organization selects
+   how a tainted session is governed when it attempts a write (`add`,
+   `update`, `import`, or memory persistence) targeting an `individual`
+   Principal's personal memory store (and optionally another organization
+   Principal via `cross_org_write_mode`):
+
+   | Rule Field | Type | Description |
+   | :--- | :--- | :--- |
+   | `personal_principal_write_mode` | string (`REQUIRED`) | Organization-selected enforcement mode for tainted sessions writing to an `individual` Principal vault: `"deny"`, `"require_approval"`, or `"audit_only"`. |
+   | `approval_authority` | string (`CONDITIONAL`) | Required when mode is `"require_approval"`: `"principal_acknowledgement"` (explicit interactive human Principal confirmation acknowledging org taint), `"org_reviewer"` (authenticated approval by a policy-designated org role such as `delegated_ou_admin`, `compliance_legal_admin`, or `super_admin`), or `"dual_approval"` (both). |
+   | `approval_ttl_seconds` | integer (`CONDITIONAL`) | Bounded validity window for an approval artifact when mode is `"require_approval"`. |
+   | `cross_org_write_mode` | string (`OPTIONAL`) | Enforcement mode for sessions tainted by `org_A` attempting writes into `org_B` (`"deny"` \| `"require_approval"` \| `"audit_only"`; defaults to `"deny"` when omitted). |
+   | `require_pep_attestation` | boolean (`OPTIONAL`) | When `true` (RECOMMENDED for `"deny"` and `"require_approval"`), Access Policy MUST refuse releasing org memory to clients/hosts that cannot attest session taint enforcement. |
+
+   Normative behavior per `personal_principal_write_mode`:
+   - **`"deny"` (Prohibit):** The PEP MUST reject the personal-vault write
+     fail-closed (`POLICY_TAINT_WRITE_DENIED`), prevent any commit, and
+     emit a correlated audit event (Section 12.8.5).
+   - **`"require_approval"` (Explicit Approval):** The PEP MUST block
+     automatic/agent-initiated commit until an authenticated, unexpired
+     approval artifact (`approval_ref`) bound to the `JCS` request
+     fingerprint and `taint_id` is verified under `approval_authority` and
+     logged (`taint_write_approval_recorded` on Plane 1 when org review is
+     involved). **Section 0.2 & Section 12.1 safeguard:** organizational
+     approval is strictly an outbound-taint gate at the PEP — the owning
+     `individual` Principal STILL MUST authenticate and authorize every
+     mutation to their own personal vault, and the organization gains ZERO
+     read, write, export, or `LegalHold` authority over personal records.
+   - **`"audit_only"` (Log Only):** The PEP permits the write (still
+     subject to Section 5.1 Principal authority on the target vault), while
+     mandating durable read-to-write correlation logging (Section 12.8.5).
+     If mandatory audit logging fails, the write MUST fail closed
+     (Section 0.9).
+4. **Multi-organization and multi-OU taint composition:** If a single
+   session accumulates taint labels from multiple organizations or OUs with
+   different Write Policies, the PEP MUST evaluate every active taint label
+   and apply **strictest-mode-wins** (`"deny" > "require_approval" >
+   "audit_only"`). Any unrecognized mode MUST fail closed (`"deny"`).
+
+#### 12.8.4 Retention Policy (`policy_type: "retention"`) — Classification and duration schedules
+
+A Retention Policy binds Section 12.5 `retention_class` classifications to
+enforceable per-organization (and OU/namespace-scoped) minimum and maximum
+preservation durations:
+
+| Rule Field | Type | Description |
+| :--- | :--- | :--- |
+| `default_retention_class` | string | Default `retention_class` assigned to new org records in scope when omitted (`"standard"` if unspecified). |
+| `schedules` | array\<object\> | Nonempty list of per-class retention rules. Each entry defines: `retention_class` (`"ephemeral"` \| `"standard"` \| `"regulated"` \| `"permanent"` \| opaque/reverse-DNS ID), `min_retention_days` (non-negative integer or `"indefinite"`), `max_retention_days` (positive integer or `null`), `post_expiry_action` (`"expire_only"` \| `"schedule_forget"` \| `"require_review"`), and optional `backup_retention_ceiling_days` (disclosed bound for Section 4.6 deferred backup removal). |
+| `allow_custom_classes` | boolean | Whether reverse-DNS / opaque custom `retention_class` identifiers beyond the four standard enums are permitted in scope. |
+
+Normative Retention Policy rules:
+
+1. **Schedule consistency:** For every schedule entry with finite bounds,
+   `min_retention_days <= max_retention_days` MUST hold. The Store MUST
+   reject contradictory schedules at policy commit (`INVALID_REQUEST`).
+2. **Minimum retention enforcement (`conflict_pending`, Section 0.10):**
+   Calling `forget` on a record whose `created_at + min_retention_days` has
+   not yet elapsed (or whose `min_retention_days` is `"indefinite"`) MUST
+   trigger Section 12.6 operational quarantine and return Section 4.8
+   `status: "conflict_pending"` with category disposition
+   `"conflict_pending"`, `reason_code: "retention_policy_conflict"`, and
+   `conflict_review_id` — using exclusively Section 4.8 vocabulary.
+3. **Maximum retention enforcement:** On `add` or `update` within scope,
+   if `max_retention_days` is non-null, `record.expires_at` MUST be
+   non-null and MUST NOT exceed `created_at + max_retention_days` (reject
+   violations with `POLICY_RETENTION_VIOLATION`).
+4. **Legal Hold precedence:** An active `LegalHold` (Section 12.6) ALWAYS
+   overrides `max_retention_days` and `post_expiry_action:
+   "schedule_forget"`, pausing destruction in quarantine until the hold is
+   released.
+5. **Prospective application:** Updating a Retention Policy applies
+   prospectively to newly created records unless an explicitly audited
+   compliance re-binding (`retroactive_scope`) is authorized by
+   `compliance_legal_admin` and recorded on Plane 1 — NEVER mutating
+   committed `MemoryRecord` `ams.aad/0.1` fields or `content_hash`.
+
+#### 12.8.5 Logging Policy (`policy_type: "logging"`) — Read-to-write correlation and audit planes
+
+A Logging Policy configures organizational audit depth, retention,
+tamper-evidence, and read-to-write linkage over Section 12.7 Dual-Plane
+Audit Logging and Section 5.7 `ExposureEvent`:
+
+| Rule Field | Type | Description |
+| :--- | :--- | :--- |
+| `read_write_correlation` | object | Configures read-to-write linkage: `enabled` (boolean; MUST be `true` whenever an active Write Policy enforces taint controls), `link_scope` (subset of `["intra_org", "cross_org", "tainted_personal_write"]`), and `retain_taint_chain_days` (positive integer). |
+| `plane_1_governance` | object | Governance / Control Plane settings: `min_retention_days` (positive integer), `tamper_evidence` (`"hash_chain"` \| `"worm"` \| `"both"`), and optional `export_sink_ref` (opaque SIEM/archive reference). |
+| `plane_2_exposure` | object | Data Access / Disclosure Plane settings: `log_denied_attempts` (boolean; RECOMMENDED `true`), `log_policy_evaluations` (boolean), `log_org_member_reads` (boolean; whether internal org member reads emit Plane 2 `ExposureEvent` entries alongside delegated/cross-org disclosures), `min_retention_days` (positive integer), `tamper_evidence` (`"hash_chain"` \| `"worm"` \| `"both"`), and optional `export_sink_ref`. |
+
+Normative Logging Policy rules:
+
+1. **Read-to-write correlation linkage:** When `read_write_correlation` is
+   enabled, every covered write (or denied/approved tainted write attempt)
+   MUST emit a durable Plane 2 audit entry carrying opaque `session_id`,
+   `correlation_id`, `taint_chain_ref` (referencing the originating org
+   read `ExposureEvent` `attempt_id`s), `policy_id`, `policy_version`, and
+   `decision` (`"allowed"` | `"denied"` | `"approved"` | `"logged"`). When
+   a write involves organizational approval (`require_approval`), the same
+   `correlation_id` MUST link the Plane 1 `taint_write_approval_recorded`
+   event with the Plane 2 decision event.
+2. **Cross-principal privacy and Sealed/Share minimization:** Read-to-write
+   correlation logs stored on the organization's audit plane MUST NOT
+   contain memory plaintext, decrypted payloads, embeddings, keys, or the
+   target `individual` Principal's personal `record_id`, personal
+   `namespace`, or personal payload metadata. For a tainted write targeting
+   a personal vault, the organization's audit entry MUST record ONLY opaque
+   `session_id`, `correlation_id`, `taint_chain_ref`,
+   `target_principal_type: "individual"`, `write_policy_mode`, `policy_id`,
+   and `decision`.
+3. **Non-downgrade invariant (Section 0.9 alignment):** A Logging Policy
+   MAY strengthen capture granularity, retention, and tamper-evidence, and
+   MUST NEVER disable, defer, or weaken Section 0.9 / Section 5.7
+   pre-disclosure durable `ExposureEvent` attempt recording, mandatory
+   `unknown` outcome visibility, or fail-closed Plane 1 Governance Audit
+   commits. Any policy configuration attempting to disable mandatory audit
+   recording MUST be rejected (`INVALID_REQUEST`).
+
+#### 12.8.6 Admin-level policy modification authority matrix
+
+Policy creation, modification, locking, and revocation are governed by
+strict per-role and per-scope authorization (Section 12.3.2). Every
+policy mutation MUST satisfy Section 0.2 (authenticated org Principal
+authority through an active `OrgMembership` + `OrgRole`), MUST emit an
+atomic Plane 1 `GovernanceAuditEvent`, and MUST fail closed if
+unauthorized or if audit recording fails:
+
+| Role / Actor | Access Policy (`access`) | Write Policy (`write` — Taint) | Retention Policy (`retention`) | Logging Policy (`logging`) | Org-Wide `locked_floor` & Cross-OU Baseline |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`super_admin`** | Create / Update / Revoke (Org-wide) | Create / Update / Revoke (Org-wide) | Create / Update / Revoke (Org-wide; MUST NOT unilaterally lift active `LegalHold` preservation) | Create / Update / Revoke (Org-wide; MUST NOT disable §0.9 / mandatory Plane 1 audit or alter past logs) | **Authorized** (sets and modifies org-wide locked floors) |
+| **`delegated_ou_admin`** | **Tighten ONLY** within `admin_scope` OUs/namespaces (narrower CIDR, stricter VPN/device) | **Tighten ONLY** within `admin_scope` (`audit_only` → `require_approval` → `deny`) | **Tighten ONLY** if explicitly delegated in `admin_scope` (higher `min_retention` / stricter class); MUST NOT weaken minimums | **Tighten ONLY** within `admin_scope` (extra capture/retention); MUST NOT disable or shorten audit | **PROHIBITED** (cannot set, weaken, or bypass org-wide locked floors) |
+| **`security_key_admin`** | Create / Update / Revoke within assigned scope (Org-wide or OU; primary owner of device/network posture) | Create / Update / Revoke within assigned scope (primary owner of taint / PEP attestation rules) | **PROHIBITED** (read-only) | **Tighten ONLY** (security telemetry / denied-attempt capture) within assigned scope; MUST NOT shorten retention | Co-authorized for `access`/`write` floors only if explicitly delegated by `super_admin` |
+| **`compliance_legal_admin`** | Read-only (MAY tighten if explicitly delegated; MUST NOT weaken security baselines) | **Tighten ONLY** for regulated scopes if delegated (MUST NOT weaken security floors) | **Primary Authority** — Create / Update / Revoke within assigned scope (Org-wide or OU) | **Primary Authority** — Create / Update / Revoke within assigned scope (read-write linkage, audit retention, WORM/hash-chain) | Co-authorized for `retention`/`logging` floors only if explicitly delegated by `super_admin` |
+| **`audit_reviewer`** | Read-only | Read-only | Read-only | Read-only | **PROHIBITED** (read-only inspection of all policy versions and history) |
+| **`key_custodian`** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** | **PROHIBITED** (strict separation of duties) |
+| **`member`** | Read-only (minimized visibility of constraints affecting own sessions) | Read-only (visibility of active taint state & write mode) | Read-only (applicable class/bounds) | **PROHIBITED** (no policy mutation; receives disclosure notice where required) | **PROHIBITED** |
+| **`store_provider`** | Blind enforcement & structural validation ONLY; **PROHIBITED** from creating, altering, or bypassing | Enforcement support ONLY (where session-bound); **PROHIBITED** from altering or bypassing | Blind enforcement ONLY; **PROHIBITED** from altering or shortening schedules | Append-only persistence & enforcement ONLY; **PROHIBITED** from disabling or tampering with logs | **PROHIBITED** |
+
+#### 12.8.7 Scope of guarantees and out-of-policy exfiltration boundary
+
+AMS defines an honest, verifiable boundary for organizational policy
+guarantees so deployments and auditors do not conflate technical policy
+enforcement with impossible absolute data-loss prevention:
+
+1. **Out-of-policy exfiltration is outside AMS responsibility:** Once an
+   authorized user lawfully views or decrypts organizational memory inside
+   an authorized client, **out-of-band / analog / out-of-policy
+   exfiltration** is explicitly **outside the technical guarantee and
+   responsibility boundary of AMS**. Specifically, AMS does NOT prevent
+   and MUST NOT be claimed to prevent:
+   - Screenshots, OS screen capture, or screen recording;
+   - Photographing or filming a physical display with an external camera;
+   - Manual transcription, dictation, re-typing, or human memorization;
+   - Manual copy-paste or OS-level clipboard extraction occurring outside
+     an AMS-controlled host or plugin boundary;
+   - Exfiltration through unmanaged endpoints or modified/non-conforming
+     clients (except to the extent Access Policy blocks such endpoints from
+     receiving organizational memory in the first place).
+2. **Normative guarantee wording boundary (policy enforcement + audit
+   recording only):** Conforming implementations, product documentation,
+   and Section 8.10 conformance claims MUST scope their guarantees strictly
+   to:
+   - **Deterministic policy enforcement** at declared AMS-controlled Policy
+     Enforcement Points (Store, managed client, host agent runtime, and
+     conforming plugin), **AND**
+   - **Durable, tamper-evident audit recording** (Plane 1 governance events,
+     Plane 2 exposure events, and configured read-to-write correlation
+     trails).
+3. **Prohibited claims:** Implementations MUST NOT claim "zero data
+   leakage", "complete exfiltration prevention", "screenshot/copy-proof
+   memory", or retroactive prevention of out-of-band human copying. Every
+   conformance claim covering Section 12.8 MUST explicitly declare the
+   enforced `policy_type` list, the exact PEP trust boundary, and the
+   exclusion of out-of-band exfiltration (screenshots, manual copying,
+   unmanaged endpoints) from AMS technical guarantees.
+
+### 12.9 Verified JSON examples
+
+The cryptographic examples below are reproducible test vectors using
+test-only keys (never use in production): per-record DEK
+`dek_org_01JORG01` = bytes `a0` through `bf` (hex), Organization Master
+Key `kek_org_acme_sealed_01` = bytes `c0` through `df`, custodian 1 slot
+wrapping key = bytes `e0` through `ff`, and custodian 1 test share = bytes
+`31` through `50`. The decrypted payload is
+`{"kind":"fact","statement":"Q4 revenue recognition follows ASC 606."}`.
+
+#### Example 1: Organization-owned `Sealed` `MemoryRecord` with `retention_class`
+
+```json
+{
+  "schema_version": "ams.record/0.1",
+  "record_id": "rec_01JORG01A2B3C4D5E6F7G8H9J0",
+  "lineage_id": "lin_01JORG01A2B3C4D5E6F7G8H9J0",
+  "version": 1,
+  "owner_id": "org_acme_01",
+  "namespace": "ns_ou_fin_9b2e1c4a",
+  "service_level": "sealed",
+  "retention_class": "regulated",
+  "status": "active",
+  "created_at": "2026-12-28T06:00:01Z",
+  "effective_at": "2026-12-28T06:00:00Z",
+  "expires_at": null,
+  "supersedes": null,
+  "superseded_by": null,
+  "content_hash": "sha256:c66bb69e6b623279be3784cc5dbea6e90da1292c22d74b213fca7fe9555351e7",
+  "provenance": {
+    "source_type": "user_explicit",
+    "actor_id": "usr_emp_42a9c1",
+    "observed_at": "2026-12-28T06:00:00Z"
+  },
+  "payload": null,
+  "sealed_payload": {
+    "alg": "AES-256-GCM",
+    "key_id": "dek_org_01JORG01",
+    "nonce": "AAAAAAAAAAAAAAAB",
+    "aad_version": "ams.aad/0.1",
+    "aad_fields": ["schema_version", "record_id", "lineage_id", "version", "owner_id", "namespace", "service_level", "supersedes", "expires_at", "effective_at", "provenance", "blind_tokens"],
+    "ciphertext": "_4v5lBZu4wCRbzXblBf0_NEqD_840vFWL0qWLYjpCOOa3_YX7a8huzsJ8fZ63SPvzu4Q9NGvlbmotXg7QkE4sIYw97JOX42BHIsxvYFnUje5H7uYrg",
+    "wrapped_dek": {
+      "alg": "AES-256-GCM",
+      "kek_id": "kek_org_acme_sealed_01",
+      "nonce": "AAAAAAAAAAAAAAAB",
+      "aad_version": "ams.wrap_aad/0.1",
+      "ciphertext": "LuAc7uim7RYAmaGlk9khazab-msZK2In0QEuUafBE4wm-qwGGpMNb9oMqkEklmJk"
+    }
+  }
+}
+```
+
+#### Example 2: Delegated Admin `OrgMembership` (OU-scoped)
+
+```json
+{
+  "schema_version": "ams.org_membership/0.1",
+  "membership_id": "mem_org_acme_0042",
+  "org_id": "org_acme_01",
+  "member_id": "usr_emp_42a9c1",
+  "ou_id": "ou_apac_eng_01",
+  "role_ids": ["delegated_ou_admin", "member"],
+  "admin_scope": {
+    "ou_ids": ["ou_apac_eng_01"],
+    "include_sub_ous": true,
+    "namespaces": ["ns_ou_eng_4c1a8e2b"]
+  },
+  "status": "active",
+  "created_at": "2026-06-01T00:00:00Z",
+  "updated_at": "2026-12-28T06:00:00Z",
+  "revoked_at": null
+}
+```
+
+#### Example 3: M-of-N `org_recovery_share` `KeySlot` (Share 1 of 2-of-3)
+
+```json
+{
+  "schema_version": "ams.key_slot/0.1",
+  "slot_id": "slot_org_rec_01_share1",
+  "slot_type": "org_recovery_share",
+  "slot_version": 1,
+  "owner_id": "org_acme_01",
+  "service_level": "sealed",
+  "kek_id": "kek_org_acme_sealed_01",
+  "device_id": null,
+  "recovery_group_id": "recgrp_org_acme_01",
+  "threshold_m": 2,
+  "total_shares_n": 3,
+  "share_index": 1,
+  "custodian_id": "usr_custodian_01",
+  "status": "active",
+  "created_at": "2026-12-28T06:00:00Z",
+  "revoked_at": null,
+  "alg": "AES-256-GCM",
+  "kdf": null,
+  "nonce": "AAAAAAAAAAAAAAAB",
+  "ephemeral_public": null,
+  "aad_version": "ams.org_slot_aad/0.1",
+  "wrapped_kek": "n0E0_jjYIfnXxiu5VesGg1av4FEUS1ziifuqLVpTPhfSnjhoFHtrzZQYi04FQZj9"
+}
+```
+
+#### Example 4: Cross-Organization `DisclosureGrant` (`org_acme_01` → `org_partner_02`)
+
+```json
+{
+  "grant_id": "grt_01JCORG01",
+  "grantor_id": "org_acme_01",
+  "subject_id": "org_acme_01",
+  "recipient_id": "org_partner_02",
+  "recipient_key_id": "key_org_partner_share_01",
+  "recipient_key_version": 3,
+  "scope": {
+    "record_ids": ["rec_01JORG02B3C4D5E6F7G8H9J0K1"],
+    "membership": "snapshot"
+  },
+  "operations": ["disclose"],
+  "permissions": {
+    "share": true,
+    "assist": false,
+    "training": false,
+    "persistent": false,
+    "future": false
+  },
+  "purpose": "joint_audit_evidence_exchange",
+  "issued_at": "2026-12-28T06:10:00Z",
+  "expires_at": "2026-12-29T06:10:00Z",
+  "constraints": {
+    "execution_id": "xorg_run_01J001",
+    "embedding_allowed": false
+  },
+  "consent_ref": "gov_evt_01J001"
+}
+```
+
+#### Example 5: `forget` Propagation Report with Legal Hold Conflict (`conflict_pending`)
+
+```json
+{
+  "request_id": "fgt_01JORG99",
+  "record_id": "rec_01JORG01A2B3C4D5E6F7G8H9J0",
+  "status": "conflict_pending",
+  "requested_at": "2026-12-28T06:20:00Z",
+  "effective_at": "2026-12-28T06:20:01Z",
+  "updated_at": "2026-12-28T06:20:01Z",
+  "results": [
+    {
+      "category": "primary_record",
+      "disposition": "conflict_pending",
+      "reason_code": "legal_hold_conflict",
+      "conflict_review_id": "crev_01JHOLD88",
+      "hold_ref": "hold_01JMATTER07"
+    },
+    {
+      "category": "caches",
+      "disposition": "deleted"
+    },
+    {
+      "category": "search_indexes",
+      "disposition": "deleted"
+    }
+  ],
+  "limitations": []
+}
+```
+
+#### Example 6: Plane 1 `GovernanceAuditEvent` (Correlated with Legal Hold Conflict)
+
+```json
+{
+  "schema_version": "ams.governance_audit/0.1",
+  "event_id": "gaud_01J009",
+  "occurred_at": "2026-12-28T06:20:01Z",
+  "org_id": "org_acme_01",
+  "ou_id": "ou_fin_01",
+  "actor_id": "usr_admin_09",
+  "actor_roles": ["delegated_ou_admin"],
+  "action": "forget_conflict_opened",
+  "target_type": "memory_record",
+  "target_id": "rec_01JORG01A2B3C4D5E6F7G8H9J0",
+  "outcome": "conflict_pending",
+  "reason_code": "legal_hold_conflict",
+  "correlation_id": "corr_fgt_01JORG99"
+}
+```
+
+#### Example 7: Access Policy (`policy_type: "access"`, Grant-Integrated)
+
+```json
+{
+  "schema_version": "ams.org_policy/0.1",
+  "policy_id": "pol_acme_access_01",
+  "org_id": "org_acme_01",
+  "policy_type": "access",
+  "policy_version": 2,
+  "scope": {
+    "scope_type": "org",
+    "ou_ids": ["ou_root_acme_01"],
+    "include_sub_ous": true,
+    "namespaces": []
+  },
+  "status": "active",
+  "enforcement": "mandatory",
+  "locked_floor": true,
+  "rules": {
+    "ip_allowlist": ["198.51.100.0/24", "2001:db8:acme::/48"],
+    "vpn_required": true,
+    "allowed_vpn_gateways": ["vpngw_acme_us_01", "vpngw_acme_apac_02"],
+    "device_conditions": {
+      "managed_device_required": true,
+      "enrolled_key_slot_required": true,
+      "attestation_levels": ["hardware_tpm", "mdm_verified"],
+      "min_posture_tier": "tier_corp_strict",
+      "taint_enforcing_client_required": true
+    },
+    "allowed_profiles": ["sealed", "connected_share"],
+    "apply_to": ["member_access", "grant_evaluation", "admin_access"]
+  },
+  "updated_by": "usr_superadmin_01",
+  "created_at": "2026-11-01T00:00:00Z",
+  "updated_at": "2026-12-28T07:00:00Z",
+  "effective_at": "2026-12-28T07:00:00Z",
+  "revoked_at": null
+}
+```
+
+#### Example 8: Write Policy (`policy_type: "write"`) and `SessionTaintLabel`
+
+```json
+{
+  "schema_version": "ams.org_policy/0.1",
+  "policy_id": "pol_acme_write_taint_01",
+  "org_id": "org_acme_01",
+  "policy_type": "write",
+  "policy_version": 1,
+  "scope": {
+    "scope_type": "ou",
+    "ou_ids": ["ou_fin_01"],
+    "include_sub_ous": true,
+    "namespaces": []
+  },
+  "status": "active",
+  "enforcement": "mandatory",
+  "locked_floor": true,
+  "rules": {
+    "personal_principal_write_mode": "require_approval",
+    "approval_authority": "dual_approval",
+    "approval_ttl_seconds": 900,
+    "cross_org_write_mode": "deny",
+    "require_pep_attestation": true
+  },
+  "updated_by": "usr_secadmin_02",
+  "created_at": "2026-12-28T07:05:00Z",
+  "updated_at": "2026-12-28T07:05:00Z",
+  "effective_at": "2026-12-28T07:05:00Z",
+  "revoked_at": null
+}
+```
+
+Attached `SessionTaintLabel` after reading an `ou_fin_01` record:
+
+```json
+{
+  "schema_version": "ams.taint_label/0.1",
+  "taint_id": "tnt_01JFIN99A1B2C3D4",
+  "session_id": "sess_01JAGENT77X8Y9Z0",
+  "source_org_id": "org_acme_01",
+  "source_ou_id": "ou_fin_01",
+  "source_policy_id": "pol_acme_write_taint_01",
+  "source_policy_version": 1,
+  "sensitivity_tier": "confidential",
+  "tainted_at": "2026-12-28T07:10:02Z",
+  "taint_chain_ref": "tchain_att_01JEXP44"
+}
+```
+
+#### Example 9: Retention Policy (`policy_type: "retention"`)
+
+```json
+{
+  "schema_version": "ams.org_policy/0.1",
+  "policy_id": "pol_acme_retention_01",
+  "org_id": "org_acme_01",
+  "policy_type": "retention",
+  "policy_version": 1,
+  "scope": {
+    "scope_type": "org",
+    "ou_ids": ["ou_root_acme_01"],
+    "include_sub_ous": true,
+    "namespaces": []
+  },
+  "status": "active",
+  "enforcement": "mandatory",
+  "locked_floor": true,
+  "rules": {
+    "default_retention_class": "standard",
+    "allow_custom_classes": true,
+    "schedules": [
+      {
+        "retention_class": "ephemeral",
+        "min_retention_days": 0,
+        "max_retention_days": 30,
+        "post_expiry_action": "schedule_forget",
+        "backup_retention_ceiling_days": 30
+      },
+      {
+        "retention_class": "standard",
+        "min_retention_days": 0,
+        "max_retention_days": 1095,
+        "post_expiry_action": "expire_only",
+        "backup_retention_ceiling_days": 90
+      },
+      {
+        "retention_class": "regulated",
+        "min_retention_days": 2555,
+        "max_retention_days": 3650,
+        "post_expiry_action": "require_review",
+        "backup_retention_ceiling_days": 90
+      },
+      {
+        "retention_class": "permanent",
+        "min_retention_days": "indefinite",
+        "max_retention_days": null,
+        "post_expiry_action": "require_review",
+        "backup_retention_ceiling_days": 90
+      }
+    ]
+  },
+  "updated_by": "usr_compliance_03",
+  "created_at": "2026-12-28T07:15:00Z",
+  "updated_at": "2026-12-28T07:15:00Z",
+  "effective_at": "2026-12-28T07:15:00Z",
+  "revoked_at": null
+}
+```
+
+#### Example 10: Logging Policy (`policy_type: "logging"`) and Correlated Tainted-Write Audit Entry
+
+```json
+{
+  "schema_version": "ams.org_policy/0.1",
+  "policy_id": "pol_acme_logging_01",
+  "org_id": "org_acme_01",
+  "policy_type": "logging",
+  "policy_version": 1,
+  "scope": {
+    "scope_type": "org",
+    "ou_ids": ["ou_root_acme_01"],
+    "include_sub_ous": true,
+    "namespaces": []
+  },
+  "status": "active",
+  "enforcement": "mandatory",
+  "locked_floor": true,
+  "rules": {
+    "read_write_correlation": {
+      "enabled": true,
+      "link_scope": ["intra_org", "cross_org", "tainted_personal_write"],
+      "retain_taint_chain_days": 365
+    },
+    "plane_1_governance": {
+      "min_retention_days": 2555,
+      "tamper_evidence": "both",
+      "export_sink_ref": "sink_acme_siem_p1"
+    },
+    "plane_2_exposure": {
+      "log_denied_attempts": true,
+      "log_policy_evaluations": true,
+      "log_org_member_reads": true,
+      "min_retention_days": 730,
+      "tamper_evidence": "hash_chain",
+      "export_sink_ref": "sink_acme_siem_p2"
+    }
+  },
+  "updated_by": "usr_compliance_03",
+  "created_at": "2026-12-28T07:20:00Z",
+  "updated_at": "2026-12-28T07:20:00Z",
+  "effective_at": "2026-12-28T07:20:00Z",
+  "revoked_at": null
+}
+```
+
+Correlated Plane 2 `ExposureEvent` (minimized — no personal `record_id`, `namespace`, or payload metadata):
+
+```json
+{
+  "event_id": "exp_01JTAINT88",
+  "attempt_id": "att_01JTAINT88",
+  "occurred_at": "2026-12-28T07:12:15Z",
+  "subject_id": "org_acme_01",
+  "grant_id": null,
+  "actor_id": "usr_emp_42a9c1",
+  "recipient_id": "target_principal_type:individual",
+  "action": "tainted_write_gate",
+  "scope_ref": "tchain_att_01JEXP44",
+  "purpose": "write_policy_taint_enforcement",
+  "profile": "AMS-Sealed",
+  "outcome": "denied",
+  "execution_id": "sess_01JAGENT77X8Y9Z0",
+  "reason_code": "POLICY_TAINT_WRITE_DENIED",
+  "correlation_id": "corr_tnt_01JFIN99A1B2C3D4"
 }
 ```

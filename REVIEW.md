@@ -17,7 +17,8 @@ are the internal review's proposals, not decisions.
   judgment. Should be resolved for the standard to be credible.
 - Each item gives an ID, severity, the issue, and a **Direction** (the
   suggested way forward). IDs are prefixed by review area: STO (storage),
-  RET (retrieval), SEC (security), FGT (forget/portability), ADP (adoption).
+  RET (retrieval), SEC (security), FGT (forget/portability), ADP (adoption),
+  ORG (principal generalization and organizational memory).
   The security review graded items High/Medium; they map to P1/P2 here.
 - Items marked *Related* overlap with each other or with already-fixed P0
   areas; please discuss them together and verify the P0 fixes cover the full
@@ -711,6 +712,209 @@ are the internal review's proposals, not decisions.
   misunderstanding of full security guarantees. *Related: STO-09, STO-16,
   SEC-H-08.*
 
+## F. Principal generalization and organizational memory (ORG)
+
+The following open issues arise from the Section 12 Principal generalization
+and organizational memory extension (`individual` / `organization` unified
+Principals, OU-scoped Google Workspace-style administration, Org Master Keys
+and M-of-N recovery, `retention_class`, `conflict_pending` legal-hold
+resolution, Dual-Plane Audit Logging, and the Section 12.8 Organizational
+Policy Framework) and should be resolved before finalizing organizational
+conformance.
+
+### P1
+
+- **ORG-P1-1 · P1 — `retention_class` is outside `ams.aad/0.1` in v0.1.**
+  To preserve backward compatibility with the 12-field `ams.aad/0.1` payload
+  AAD test vectors, `MemoryRecord.retention_class` sits outside payload AAD
+  and relies on Store immutability plus Plane 1 Governance Audit. A
+  compromised or misconfigured Store could alter `retention_class` (for
+  example, downgrading `"regulated"` to `"ephemeral"` or forging a retention
+  lock) without causing client AEAD decryption to fail. **Direction:**
+  decide whether to introduce `ams.aad/0.2` binding `retention_class` (and
+  optionally `owner_type`) into payload AAD, or define a detached signed
+  governance attestation covering retention classification and `LegalHold`
+  state, while clarifying how post-creation retention reclassification works
+  without mutating committed ciphertext. *Related: SEC-H-01, STO-14,
+  ADP-P1-4.*
+- **ORG-P1-2 · P1 — OU-level key partitioning vs Org-wide KEK offboarding
+  blast radius.** Under a single org-wide Organization Master Key, any
+  unverified or unmanaged-BYOD employee departure triggers Section 11.6
+  compromise remediation (DEK replacement + payload re-encryption) across
+  the entire organization's Sealed/Share corpus, which may be operationally
+  prohibitive at enterprise scale. Partitioning Org KEKs per OU or namespace
+  reduces blast radius, but transferring a member or record between OUs
+  then requires key migration or re-wrapping and complicates cross-OU
+  client search. **Direction:** specify a normative KEK-partitioning
+  profile (org-wide vs OU-scoped vs namespace-scoped KEKs), define
+  transition semantics when a record or member moves across OUs, and define
+  objective attestation criteria distinguishing "verified clean device wipe"
+  (Section 11.4 re-wrap) from unverified departure (Section 11.6 full
+  re-encryption). *Related: SEC-H-07.*
+- **ORG-P1-3 · P1 — IdP / SSO / SCIM trust boundary vs operator-blindness
+  in Sealed and Share.** Immediate offboarding (`revoke_membership`) and
+  RBAC enforcement typically integrate with enterprise identity providers
+  (Google Workspace, Okta, Entra ID). If the Store unilaterally trusts IdP
+  or SCIM webhooks to enroll new `device` or `org_recovery_share` key slots,
+  a compromised IdP directory sync or rogue Store could inject a shadow
+  member or custodian slot to obtain the Org KEK. **Direction:** separate
+  directory-driven **revocation/suspension** (which SHOULD fire immediately
+  from IdP/SCIM events) from cryptographic **key-slot admission** (which
+  MUST require out-of-band cryptographic signing or transparency-logged
+  approval from an already-enrolled `super_admin` or `security_key_admin`
+  client, analogous to Section 6.4.1 key pinning). *Related: SEC-H-07,
+  SEC-M-03.*
+- **ORG-P1-4 · P1 — `conflict_pending` edge cases: mixed-source derived
+  records, review SLAs, gag orders, and plugin synchronization.**
+  Section 12.6 defines `conflict_pending` for Legal Hold vs `forget`, but
+  several operational boundaries remain open: (a) a single derived artifact
+  `D1` derived from source `A` (under active `LegalHold`) and source `B`
+  (subject to a mandatory erasure request with no hold); (b) review SLA
+  timeouts or escalation when a `conflict_review_id` remains unresolved
+  indefinitely; (c) behavior under a lawful non-disclosure / gag order
+  forbidding informing the requester of an active hold; and (d) updating
+  `plugin/reference/ams.mjs` (`FORGET_DISPOSITIONS`, `FORGET_STATUSES`) and
+  conformance harness to stay 100% synchronized with the updated
+  Section 4.8 vocabulary (Section 0.10). **Direction:** specify split/quarantine
+  handling for mixed held/unheld derived inputs, optional SLA metadata on
+  `conflict_review_id`, explicit Section 8.10 conformance-claim disclosure
+  for legal compulsion, and lockstep updates to the reference plugin and
+  JSON Schemas. *Related: FGT-07, SEC-M-04, ADP-P1-3.*
+- **ORG-P1-5 · P1 — Cross-organization `ShareDelivery` ingress key
+  lifecycle.** Section 12.2.3 reuses Section 5.2 `DisclosureGrant` and
+  Section 6.4 `ShareDelivery` with `recipient_id = org_B`. Unlike an
+  individual's single device key, `org_B` has many members and devices:
+  how `org_B`'s pinned share ingress private key (`recipient_key_id`,
+  `recipient_key_version`) is held, wrapped under `org_B`'s Org/OU KEK,
+  rotated when an `org_B` member departs, and communicated to `org_A`
+  without introducing Store-side key custody is not yet normatively
+  specified. **Direction:** define a standard organizational share-ingress
+  keypair wrapping pattern (sealed under `org_B`'s `connected_share` Org
+  KEK) and authenticated key-continuity notification across organizations.
+- **ORG-P1-6 · P1 — Client/host PEP enforcement boundary and bypass risk
+  for Write Policy session taint labels.** Section 12.8.3 attaches sticky
+  `SessionTaintLabel` values when a session reads `organization`-owned
+  memory and enforces `deny`, `require_approval`, or `audit_only` on
+  subsequent writes to an `individual` Principal's vault. However, if a
+  user runs an untrusted/BYOD client or a non-conforming agent host that
+  drops taint metadata, a separate personal Store cannot independently
+  observe that the session read org memory. Multi-agent/subagent delegation
+  chains also create edge cases around transitive taint propagation and
+  authorized declassification. **Direction:** define a verifiable PEP
+  attestation handshake (`taint_enforcing_client_required` /
+  `require_pep_attestation`) so orgs requiring `deny` or `require_approval`
+  refuse releasing org memory to unattested clients; specify transitive
+  taint propagation across subagent `execution_id` chains and formal
+  conditions for clean-context reset vs audited declassification.
+  *Related: SEC-M-03, ORG-P2-2.*
+- **ORG-P1-7 · P1 — Signal trust and spoofing model for Access Policy
+  predicates across transport-independent bindings.** Section 12.8.2
+  integrates `ip_allowlist`, `vpn_required`, and `device_conditions` into
+  Section 5.4 grant evaluation, while AMS Core is transport-independent
+  (Section 1.2). Without a normative provenance contract for network and
+  device signals, reverse proxies, NAT/CGNAT, spoofed `X-Forwarded-For`
+  headers, or self-asserted client posture claims can bypass Access Policy
+  or cause inconsistent denials across HTTP, MCP, and local bindings.
+  **Direction:** define a binding-supplied `VerifiedRequestContext`
+  contract separating transport-verified peer/VPN gateway attributes from
+  cryptographically attested device posture (MDM/TPM/enrolled `KeySlot`
+  proof), require fail-closed denial on unverified self-asserted claims,
+  and document per-binding attestation profiles in the binding specs.
+  *Related: ADP-P1-1, SEC-H-08, ORG-P1-3.*
+- **ORG-P1-8 · P1 — Cross-principal privacy tension in Logging Policy
+  read-to-write correlation.** Section 12.8.5 links organizational reads
+  to subsequent tainted personal-vault write attempts (`audit_only`,
+  `require_approval`, or `deny`). Even with Section 12.8.5's prohibition
+  on recording personal `record_id`, `namespace`, or payload metadata in
+  org audit planes, timestamp/frequency correlation or misconfigured
+  client telemetry could still expose personal vault activity to an
+  employer, creating tension with Section 12.1 personal/org isolation and
+  workplace privacy law. **Direction:** codify an explicit field allowlist
+  for cross-principal tainted-write audit entries (opaque `session_id`,
+  `correlation_id`, `taint_chain_ref`, `target_principal_type`,
+  `write_policy_mode`, `decision` only), prohibit forwarding personal
+  identifiers or content fingerprints to org SIEM sinks, and require
+  explicit user-facing disclosure when a managed client participates in
+  org taint logging. *Related: SEC-M-01, STO-12, ORG-P2-4.*
+
+### P2
+
+- **ORG-P2-1 · P2 — Machine-readable schemas, reference plugin parity, and
+  optional `"AMS-Org"` conformance claim axis.** Section 12 introduces
+  `Principal`, `OrgMembership`, `OrganizationalUnit`, `OrgRole`,
+  `LegalHold`, `GovernanceAuditEvent`, `org_recovery_share` key slots,
+  `retention_class`, and `conflict_pending`, plus new operations
+  (`revoke_membership`, `place_legal_hold`, `release_legal_hold`,
+  `resolve_forget_conflict`). Neither JSON Schema 2020-12 files nor
+  `plugin/reference/ams.mjs` yet implement these objects or `AMS-ORG-*`
+  tests. **Direction:** publish JSON Schema 2020-12 definitions for all
+  Section 12 entities, align `plugin/reference/ams.mjs` with Section 4.8
+  `conflict_pending`, and register `"AMS-Org"` as a distinct optional
+  conformance axis under `ADP-P1-7` so individual-only implementations are
+  not burdened with org RBAC while org-claiming deployments must pass
+  `AMS-ORG-*`. *Related: ADP-P1-3, ADP-P1-7, STO-14.*
+- **ORG-P2-2 · P2 — Multi-organization client context isolation and bulk
+  org-to-org ownership transfer (M&A / divestiture).** An individual may
+  simultaneously hold a personal vault and memberships in multiple
+  organizations, creating risk of client-side cross-principal key or local
+  search-index leakage. Likewise, Section 12.2.4 defines personal-to-org
+  ownership transfer, whereas mergers, acquisitions, and subsidiary
+  spin-offs require bulk `Org A → Org B` ownership transfer. **Direction:**
+  specify client-side per-`owner_id` keystore/index isolation requirements
+  and generalize Path B ownership transfer to batch `Org A → Org B`
+  transfers with dual `super_admin` approval and client-side re-encryption.
+- **ORG-P2-3 · P2 — External SSOT storage bindings (Section 10) for
+  organizational vaults.** Enterprise external repositories (Google Drive
+  Shared Drives, Notion Teamspaces, SharePoint) include native workspace
+  admin override, native sharing links, and native eDiscovery/Vault hooks
+  that can bypass AMS OU scoping, immediate offboarding cutoff, or Plane 2
+  `ExposureEvent` pre-recording. **Direction:** require organizational
+  Section 10 binding declarations to map native workspace admin powers,
+  native eDiscovery holds, and offboarding propagation lag against
+  `AMS-ORG-*`, barring `full` guarantee claims wherever native direct-read
+  bypasses AMS enforcement. *Related: SEC-H-08, STO-16, ADP-P2-2.*
+- **ORG-P2-4 · P2 — Dual-Plane Audit tamper-evidence format and departed
+  employee PII minimization.** Section 12.7 recommends hash-chaining
+  (`prev_event_hash`) or WORM storage for Plane 1 Governance Audit logs
+  but does not yet fix an interoperable cryptographic log format or resolve
+  tensions between long-term regulatory audit retention and departed-employee
+  privacy requests (e.g., erasing personal identifiers from historical
+  governance logs). **Direction:** specify canonical `JCS` hash-chain
+  computation for `prev_event_hash`, require opaque pseudonymous
+  `member_id` values in both audit planes (with real-name resolution kept
+  strictly in an external enterprise directory), and publish retention vs
+  pseudonymization guidance. *Related: SEC-M-01, STO-12.*
+- **ORG-P2-5 · P2 — Distributed policy-cache staleness and multi-OU policy
+  conflict determinism.** Section 12.8.1 requires strictest-wins policy
+  composition and re-evaluation at admission, pagination, replay, and
+  commit, but distributed edge nodes caching `OrgPolicy` bundles can serve
+  stale allowlists or taint modes during propagation lag, and a member
+  belonging to multiple OUs with distinct `retention` schedules can trigger
+  ambiguous `min_retention_days > max_retention_days` intersections.
+  **Direction:** introduce a monotonic `policy_epoch` per
+  `(source_store_id, org_id)` paired with bounded fail-closed cache TTLs,
+  specify deterministic multi-OU conflict detection at policy commit time
+  and membership assignment time, and formalize error-code separation
+  between `POLICY_DENIED`, `POLICY_TAINT_WRITE_DENIED`,
+  `POLICY_RETENTION_VIOLATION`, `POLICY_FLOOR_VIOLATION`, and
+  existence-hiding `NOT_FOUND`. *Related: STO-15, ADP-P1-5, ORG-P1-1.*
+- **ORG-P2-6 · P2 — Machine-readable `OrgPolicy` schemas, policy
+  portability, and out-of-policy exfiltration claim verification.**
+  Section 12.8 introduces `OrgPolicy` (`ams.org_policy/0.1`),
+  `SessionTaintLabel` (`ams.taint_label/0.1`), four core policy types plus
+  reverse-DNS extensions, admin-level policy RBAC, and `AMS-ORG-POLICY-*`
+  tests, none of which yet have JSON Schema 2020-12 files, export/import
+  loss-report codes for unsupported policy types, or reference plugin
+  support. **Direction:** publish JSON Schema 2020-12 schemas for
+  `OrgPolicy` (discriminated by `policy_type`), `SessionTaintLabel`, and
+  `VerifiedRequestContext`; standardize `org_policies[]` in
+  `ams.export/0.1` with `blocking: true` import rejection when active
+  mandatory policy types are unsupported; and add conformance-claim
+  linting verifying that claims covering Section 12.8 limit guarantees to
+  policy enforcement + audit recording and explicitly exclude screenshots
+  and manual copying (Section 12.8.7). *Related: ADP-P1-3, ADP-P1-7,
+  ORG-P2-1.*
+
 ## Cross-cutting discussion threads
 
 Several items are two or more views of the same underlying problem; reviewers
@@ -724,7 +928,11 @@ may find it productive to discuss them together:
 | Terminology, error registry, and status-value unification | STO-13, STO-17, SEC-M-04, FGT-07, ADP-P1-5 |
 | Deterministic search, snapshot pagination, read consistency | RET-P1-2, RET-P1-3, RET-P2-2, STO-15, ADP-P1-6 |
 | External storage bindings and guarantee grades | STO-09, STO-16, SEC-H-08, ADP-P1-7, ADP-P2-2 |
-| Metadata minimization and existence oracles | STO-12, SEC-M-01, SEC-M-02, RET-P1-4 |
+| Metadata minimization and existence oracles | STO-12, SEC-M-01, SEC-M-02, RET-P1-4, ORG-P1-8, ORG-P2-4 |
 | Client-side search, explain, and ranking contracts | RET-P1-1, RET-P1-5, RET-P2-1 |
+| Organizational key custody, IdP trust, and offboarding blast radius | SEC-H-07, SEC-M-03, ORG-P1-2, ORG-P1-3, ORG-P1-5 |
+| Retention classification, legal hold conflicts, and forget vocabulary | FGT-07, SEC-H-01, SEC-M-04, ORG-P1-1, ORG-P1-4, ORG-P2-5 |
+| Organizational policies, taint enforcement, and access signal attestation | SEC-M-03, SEC-H-08, ADP-P1-1, ORG-P1-6, ORG-P1-7, ORG-P1-8, ORG-P2-5, ORG-P2-6 |
+| Organizational schemas, conformance axes, and external workspace bindings | STO-14, SEC-H-08, ADP-P1-3, ADP-P1-7, ORG-P2-1, ORG-P2-2, ORG-P2-3, ORG-P2-6 |
 
 Comment via GitHub Discussions or the spec-review issue template.
