@@ -79,6 +79,46 @@ and `postgres` drivers), see the reference provider repository:
 - [Allen Labs Memory Provider](https://github.com/allenlabs/memory-provider)
 - [Self-deploy on Cloudflare Workers + D1](https://github.com/allenlabs/memory-provider#self-deploy-on-cloudflare)
 
+### Hosted free beta: Itnory
+
+[Itnory](https://itnory.allenlabs.org) is Allen Labs' early-stage hosted
+free beta built on the reference provider: Sealed-profile (ciphertext-
+payload) storage, waitlist onboarding, and data export and deletion. No
+AMS conformance claim is made for the hosted beta yet. Access is rolled
+out gradually via waitlist invitation; joining the waitlist does not
+guarantee immediate access, and public sign-up is not yet open.
+
+For Sealed records the Itnory provider stores payload ciphertext only and
+holds no decryption keys, so it cannot decrypt record content — conditioned
+on the residual envelope metadata and access patterns it can still observe
+(disclosed in the draft privacy policy; see the claim rules in
+`spec/SPEC.md` Section 8.9). The guarantee covers the Itnory Provider
+only: if you choose an external store such as Notion, EdgeEver, or
+Obsidian, that store's operator is not covered, and putting plaintext into
+an external store is your explicit choice. Under the draft privacy policy,
+export covers all non-forgotten records and database backups expire on a
+rolling schedule of up to 30 days.
+
+The intended operating model is two mode-separated deployments, each with
+its own database and JWT audience (a token minted for one mode is rejected
+by the other). Mode is fixed per deployment; moving between modes is an
+explicit migration:
+
+- Sealed: https://sealed.itnory.allenlabs.org
+- Connected: https://connected.itnory.allenlabs.org
+
+Current enforcement status is documented in the provider's
+[deployment mode segregation doc](https://github.com/allenlabs/memory-provider/blob/main/docs/segregation.md):
+JWT audience separation is enforced in code, but route-level mode gating
+is not yet implemented — the shared worker entry currently serves all
+profiles on any deployment, `PROVIDER_MODE` is advisory only (no code
+reads it yet), storage isolation is operational rather than code-enforced,
+and no CI gate exists yet.
+
+Draft legal documents (subject to counsel review):
+[privacy policy](https://github.com/allenlabs/memory-provider/blob/main/docs/privacy.md),
+[terms of service](https://github.com/allenlabs/memory-provider/blob/main/docs/terms.md).
+
 ### Participate in public review
 
 The v0.1 specification draft (`spec/SPEC.md`) is open for public review:
