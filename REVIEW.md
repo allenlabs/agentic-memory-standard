@@ -18,7 +18,8 @@ are the internal review's proposals, not decisions.
 - Each item gives an ID, severity, the issue, and a **Direction** (the
   suggested way forward). IDs are prefixed by review area: STO (storage),
   RET (retrieval), SEC (security), FGT (forget/portability), ADP (adoption),
-  ORG (principal generalization and organizational memory).
+  ORG (principal generalization and organizational memory), DRM (dreaming,
+  index injection, evaluation, and derived layouts).
   The security review graded items High/Medium; they map to P1/P2 here.
 - Items marked *Related* overlap with each other or with already-fixed P0
   areas; please discuss them together and verify the P0 fixes cover the full
@@ -915,6 +916,103 @@ conformance.
   and manual copying (Section 12.8.7). *Related: ADP-P1-3, ADP-P1-7,
   ORG-P2-1.*
 
+## G. Dreaming, index injection, evaluation, and derived layouts (DRM)
+
+The following open issues arise from the new Sections 13–16 (Dreaming
+integration semantics, the session-start index injection pattern, usefulness
+evaluation kept separate from conformance, and the filesystem-like derived
+layout binding pattern) and should be resolved before those sections are
+relied on for implementation or conformance claims.
+
+### P1
+
+- **DRM-P1-1 · P1 — Commit authority for recurring provider-side dreaming runs
+  is undefined.** §13.8 lets an Assist pipeline execute dreaming within one
+  active grant, but §0.2/§5.1 allow the service only to *propose* outputs;
+  every output commit needs a Principal-authorized write, and background runs
+  additionally need `future` on the grant (§13.8 rules 1–3). Whether a
+  standing Principal authorization (a "dreaming policy" object: scope,
+  schedule, method) can pre-authorize recurring commits without per-run
+  approval — and how proposed outputs queue for approval and how `forget`
+  during queuing is handled — is not specified. **Direction:** define a
+  Principal-authorized dreaming policy object with bounded scope, schedule,
+  and method that pre-authorizes commits, or require per-run confirmation;
+  specify queue semantics and mid-queue forget handling; keep single-basis
+  grant evaluation (§0.8) intact.
+- **DRM-P1-2 · P1 — §6.4.2.4 vs client-committed dreaming outputs in Share.**
+  The plain text of §6.4.2 item 4 ("generate, store or use … summaries,
+  inference … from Share records") can be read to prohibit the Store from
+  holding *any* summary derived from Share records, even client-committed
+  ones, while §6.2 permits local client processing and `add` is a core
+  operation in all profiles. §13.8 rule 6 therefore fails closed for now: an
+  implementation MUST NOT commit dreaming outputs derived from Share records
+  to a Share store until the relationship is clarified. **Direction:** confirm
+  whether §6.4.2 item 4 targets only provider-generated artifacts and amend
+  its wording accordingly (e.g., "provider-generated"), which would let
+  §13.8 rule 6 permit Principal-committed outputs as ordinary ciphertext
+  records — or keep the strict reading and scope Share dreaming outputs to
+  non-Share stores; update the `AMS-SHARE-*` tests accordingly either way.
+- **DRM-P1-3 · P1 — Cross-lineage merge vs the linear chain invariant;
+  absorbed duplicates remain active.** §13.3 keeps merges as new-lineage
+  records with `derived_from` because §2.4 permits supersession within one
+  lineage only; absorbed duplicates therefore stay active until the Principal
+  retires them (§13.3.4, §13.5.1), so merged knowledge coexists with its
+  duplicates indefinitely and duplicate handling in search ranking is
+  unspecified. **Direction:** define whether absorbed inputs should be
+  batch-retired by the Principal, whether a merge may create a new
+  cross-lineage link type (which would amend §2.4), and deterministic
+  duplicate-handling rules in §3.3.
+- **DRM-P1-4 · P1 — Index injection is a disclosure channel with
+  prompt-injection amplification.** §14 injects derived content into the
+  agent context at session start; §14.3.4 requires grant operation naming and
+  §5.7 recording, but untrusted-content marking is only SHOULD-level,
+  exposure-event semantics for context injection are undefined, and
+  per-entry size/count bounds are declarative only. Record content containing
+  natural-language instructions is not authority (§9.5), but injection
+  increases exposure to it. **Direction:** make untrusted-content marking
+  MUST-level for host bindings, define the `ExposureEvent` action vocabulary
+  for injection, and set normative bounds on injected entries.
+
+### P2
+
+- **DRM-P2-1 · P2 — Provenance vocabulary, schema registration, and test
+  coverage for Sections 13–16.** §13.6 uses `source_type: "agent_inferred"`
+  plus a `payload.provenance.dreaming` extension rather than dedicated enum
+  values (a `payload.provenance` row was added to §2.2 with §13); whether
+  `"dreaming"` and a `"consolidation"` `supersession_reason` should join the
+  §2.3 enums is open. The new objects (`index_injection` in §9.3/§14.1,
+  `ams.index/0.1`, `ams.eval/0.1`, `ams.binding/0.1`) have no JSON Schema
+  2020-12 definitions, the reference plugin and manifest schema do not implement
+  them, and Section 8.1's test-coverage range still stops at Section 12.
+  **Direction:** decide enum extension vs extension object; publish JSON
+  Schemas for the new objects; update `plugin/reference/ams.mjs` and the
+  manifest schema in lockstep; add `AMS-DREAM-*`/`AMS-INDEX-*` test groups and
+  extend §8.1's range. *Related: ADP-P1-3, STO-14, ORG-P2-1.*
+- **DRM-P2-2 · P2 — Utility evaluation claims are self-reported with no
+  verification path.** §15 separates utility from conformance and mandates
+  conditions disclosure, but enforcement is documentary only; nothing prevents
+  unmatched-condition comparisons in marketing material. **Direction:**
+  require the `ams.eval/0.1` conditions report to be published alongside any
+  public claim, consider CI linting of claim artifacts, and cross-reference
+  the utility-as-conformance prohibition from the §8.10 claim rules.
+  *Related: ADP-P1-7.*
+- **DRM-P2-3 · P2 — Filesystem layout crash consistency and filename opacity
+  tension.** §16 maps records to files plus sidecars; atomic multi-file commit
+  gaps force `partial` guarantee levels (related STO-09), and §2.1's
+  opaque-metadata rules conflict with the human-meaningful filenames users
+  expect in file-based vaults. **Direction:** define a journaled commit
+  pattern for file bindings, and a filename-opacity profile for Sealed
+  (opaque names with client-side local mapping) vs Assist (meaningful names
+  permitted). *Related: STO-09, ADP-P2-2, STO-12.*
+- **DRM-P2-4 · P2 — Session traces as dreaming inputs remain outside the
+  record model.** §13.2.3 now bars provider-side trace inputs in v0.1 and
+  requires disclosure for client-side use, but trace retention, authorization,
+  forget coverage, and export handling are still undefined while dreaming
+  outputs derive from them. **Direction:** either register traces as derived
+  data with `derived_from` links to source records where applicable, or scope
+  them out explicitly with disclosure requirements; define forget propagation
+  from records to trace-derived outputs. *Related: FGT-07, STO-12.*
+
 ## Cross-cutting discussion threads
 
 Several items are two or more views of the same underlying problem; reviewers
@@ -934,5 +1032,11 @@ may find it productive to discuss them together:
 | Retention classification, legal hold conflicts, and forget vocabulary | FGT-07, SEC-H-01, SEC-M-04, ORG-P1-1, ORG-P1-4, ORG-P2-5 |
 | Organizational policies, taint enforcement, and access signal attestation | SEC-M-03, SEC-H-08, ADP-P1-1, ORG-P1-6, ORG-P1-7, ORG-P1-8, ORG-P2-5, ORG-P2-6 |
 | Organizational schemas, conformance axes, and external workspace bindings | STO-14, SEC-H-08, ADP-P1-3, ADP-P1-7, ORG-P2-1, ORG-P2-2, ORG-P2-3, ORG-P2-6 |
+| Dreaming commit authority, Share output storage, and merge semantics | DRM-P1-1, DRM-P1-2, DRM-P1-3, STO-08 |
+| Index injection as a disclosure channel | DRM-P1-4, RET-P1-1, SEC-M-02 |
+| Provenance vocabulary, schemas, and test coverage for Sections 13–16 | DRM-P2-1, ADP-P1-3, STO-14 |
+| Utility evaluation vs conformance claims | DRM-P2-2, ADP-P1-7 |
+| File-based bindings, crash consistency, and filename opacity | DRM-P2-3, STO-09, ADP-P2-2, STO-12 |
+| Session traces and derived-data registration | DRM-P2-4, FGT-07, STO-12 |
 
 Comment via GitHub Discussions or the spec-review issue template.

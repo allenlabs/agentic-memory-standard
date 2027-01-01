@@ -157,6 +157,7 @@ All timestamps MUST be RFC 3339 UTC strings (e.g., `2026-12-27T07:45:00Z`). Iden
 | `payload.structured` | Payload | object | `OPTIONAL` | Immutable | Machine-readable key-value representation preserving exact semantics across migrations (e.g., normalized units, entities, ISO dates). |
 | `payload.tags` | Payload | array\<string\> | `OPTIONAL` | Immutable | Case-normalized labels for deterministic filtering. |
 | `payload.locale` | Payload | string | `OPTIONAL` | Immutable | BCP 47 language tag for `payload.statement` (e.g., `"en-US"`, `"ko-KR"`). |
+| `payload.provenance` | Payload | object | `OPTIONAL` | Immutable | Additional provenance beyond the envelope `provenance` field (Section 2.3 rule 2); inside the encrypted payload for Sealed and Share. Dreaming outputs record `payload.provenance.dreaming` here (Section 13.6). |
 | `sealed_payload` | Payload | object \| null | `REQUIRED` | Immutable except `wrapped_dek` | Object for `sealed` and `connected_share`. MUST be `null` for `connected_assist`. |
 | `sealed_payload.alg` | Payload | string | `REQUIRED` in object | Immutable | `AES-256-GCM` in v0.1. |
 | `sealed_payload.key_id` | Payload | string | `REQUIRED` in object | Immutable | Opaque reference to the per-record DEK (`dek_id`, Section 11), or to a client-held content key in Section 2.5 payload-layer test vectors. |
@@ -2373,12 +2374,15 @@ host's specification version.
 - `service_levels` — subset of `sealed`, `connected_share`,
   `connected_assist`.
 - `embeddings` — `none` | `assist-opt-in`.
-- `derived_data_propagation` — boolean plus declared scope.
+- `derived_data_propagation` — object with `enabled` (boolean) and `scope`
+  (declared propagation scope, such as Section 4.8 category names).
 - `exposure_recording` — boolean.
 - `grant_enforcement` — `technical` | `contractual` | `organizational` |
   `unknown` (enforcement mechanism classification; technical enforcement
   is required wherever Sections 5–8 mandate fail-closed controls).
 - `loss_reporting` — boolean.
+- `index_injection` — OPTIONAL session-start index injection declaration
+  object (Section 14.1); omit when the plugin does not offer index injection.
 
 Rules:
 
@@ -4461,3 +4465,523 @@ Correlated Plane 2 `ExposureEvent` (minimized — no personal `record_id`, `name
   "correlation_id": "corr_tnt_01JFIN99A1B2C3D4"
 }
 ```
+
+---
+
+## 13. Dreaming (Memory Integration) Semantics
+
+### 13.1 Definition and scope
+
+**Dreaming** is an integration process that runs over a bounded, explicitly
+enumerated input set — session traces and/or existing `MemoryRecord`
+revisions — and produces derived records that consolidate, merge, split, or
+refine the inputs. Dreaming is a process around the AMS operations, not a new
+wire operation: v0.1 defines no `dream` operation, and the Section 1.2
+non-goals apply. AMS does not mandate how integration logic works; it defines
+the authorization, provenance, and propagation contract around it.
+
+1. A dreaming run MUST have a stable `run_id` and an input set fixed before
+   processing begins. The run and its configuration MUST be recorded in the
+   provenance of every output (Section 13.6).
+2. Dreaming MUST NOT create, mutate, or delete records outside Sections 3,
+   4, and 5. Every output record is committed through `add` or `update` with
+   Principal authority (Sections 0.2 and 5.1); a service or agent MAY propose
+   outputs but MUST NOT commit them on its own authority.
+3. Dreaming MUST NOT trigger, imply, or silently perform a profile transition
+   (Sections 0.7 and 6.7).
+
+### 13.2 Inputs
+
+1. Inputs are of two kinds: (a) **session traces** — client-side conversation
+   or event logs that are not themselves `MemoryRecord` instances; and (b)
+   **record sets** — explicit lists of existing revision IDs.
+2. Every record input MUST be an authorized, live revision at run start —
+   `status == "active"` and unexpired (Sections 2.2 and 2.4) — and the
+   complete transitive source set of every derived input MUST be covered by
+   the same single authorization basis (Section 5.4). Provider-side runs
+   MUST NOT combine inputs across grants (Section 0.8).
+3. Session traces are outside the `MemoryRecord` model in v0.1. An
+   implementation that uses traces as dreaming input MUST disclose their
+   retention, authorization, and deletion handling, and MUST treat trace
+   content derived from a forgotten record as affected derived data under
+   Section 4.2. Provider-side runs MUST use record-set inputs only in v0.1:
+   grant scope is record-level (Sections 0.8 and 5.4), so trace content MUST
+   first be committed as `MemoryRecord` revisions through Principal-authorized
+   `add` before any provider-side processing. Client-side runs MAY use traces
+   directly, subject to the disclosure duties of this item.
+4. Inputs MUST be revalidated — authorization, deletion state, supersession,
+   and expiration — immediately before each output commit (Section 4.3.1). A
+   run MUST NOT commit outputs derived from inputs that became forgotten,
+   superseded, expired, or unauthorized mid-run, and a re-run MUST NOT
+   resurrect forgotten content (Sections 0.5 and 4.4).
+
+### 13.3 Outputs and links
+
+1. Every dreaming output that is a `MemoryRecord` MUST carry durable
+   `derived_from` links to all direct input revision IDs, committed with the
+   record (Section 4.2). In Sealed and Share these mappings are
+   client-maintained and encrypted; protected relationships MUST NOT be
+   disclosed to the Store (Section 4.2).
+2. **New-lineage outputs** (merges, splits, and multi-source summaries) use
+   `version: 1`, `supersedes: null`, and a fresh `lineage_id`. A merge MUST
+   NOT point `supersedes` at revisions of more than one lineage: the linear
+   chain invariant of Section 2.4 permits supersession within one lineage
+   only.
+3. **Refinement outputs** (a derived revision replacing one lineage's head)
+   are committed via `update` per Section 3.5, with `supersedes` set to the
+   prior head and a valid `provenance.supersession_reason` (Section 2.3).
+4. A dreaming run MUST NOT delete, tombstone, or supersede its inputs.
+   Retiring absorbed or split inputs requires separate Principal-authorized
+   `forget` or `update` (Section 0.2).
+
+### 13.4 Conflict resolution
+
+1. When inputs conflict, dreaming MUST NOT silently discard any input's
+   contribution. The run MUST either (a) preserve the conflicting
+   contributions as separate derived records whose provenance reflects the
+   conflict, or (b) withhold output commit and surface the conflict to the
+   Principal for review.
+2. Resolution behavior MUST be deterministic for a fixed input set and run
+   configuration, and the configuration identifier MUST be recorded in output
+   provenance (Section 13.6).
+3. Output confidence MUST be recorded when input confidences exist — in the
+   envelope `provenance` where Section 2.3 permits it, and otherwise inside
+   `payload.provenance` (Section 2.3 rule 2) — and SHOULD NOT exceed the
+   minimum confidence of the contributing inputs.
+
+### 13.5 Duplicate merging and large-unit splitting
+
+1. **Duplicate merge.** When inputs are duplicates of one another, the merged
+   output is a new-lineage derived record (Section 13.3) whose `derived_from`
+   covers every duplicate. Dreaming MUST NOT mark merged inputs superseded or
+   otherwise remove them from the authorized set; they remain retrievable
+   under Section 3.3 until the Principal retires them.
+2. **Split.** When one input is composite or exceeds an implementation-defined
+   size bound disclosed in the run configuration, the outputs are multiple
+   new-lineage derived records, each with `derived_from` pointing at the
+   source revision. The source remains active until Principal action.
+3. Merging and splitting MUST NOT lose provenance: every output MUST remain
+   traceable to every input revision (Section 4.2), so that `forget` on any
+   input propagates to every affected output (Section 13.7).
+
+### 13.6 Provenance of dreaming outputs
+
+1. Dreaming outputs MUST use `provenance.source_type: "agent_inferred"` and
+   MUST NOT use `"user_explicit"` (consistent with test AMS-ASSIST-004,
+   Section 8.5).
+2. The dreaming generation and its input list MUST be recorded in
+   `payload.provenance.dreaming` — the extension point that Section 2.3 rule 2
+   provides for additional provenance. In Sealed and Share this object is
+   inside the encrypted payload; envelope-visible provenance MUST remain
+   within the Section 2.3 limits. The object MUST contain `run_id`, `method`,
+   `config_id`, `started_at`, `completed_at`, `input_record_ids` (or opaque
+   trace references, format implementation-defined and disclosed in the run
+   configuration), and `conflict_policy` (`"preserve_all"` per Section 13.4
+   item 1(a), `"principal_review"` per item 1(b), or a reverse-DNS extension).
+3. Envelope `provenance.actor_id` identifies the executing actor of the run
+   (the client, plugin, or service identity) and `provenance.observed_at` is
+   the time the output was derived; both remain subject to Section 2.3.
+
+Example `payload` fragment from a client-side run by the Principal's client
+over its own Share and Sealed records (the `provenance` member shown is
+`payload.provenance`; for Sealed and Share the entire `payload` is encrypted
+inside `sealed_payload`, distinct from the envelope `provenance` field of
+Section 2.3):
+
+```json
+{
+  "provenance": {
+    "dreaming": {
+      "run_id": "drm_01JFR9K8V2X7M4N6P8Q0R2S4T6",
+      "method": "org.example.consolidation/v1",
+      "config_id": "org.example.consolidation-config/3",
+      "started_at": "2026-12-27T08:00:00Z",
+      "completed_at": "2026-12-27T08:05:00Z",
+      "input_record_ids": [
+        "rec_01JFR9K8V2X7M4N6P8Q0R2S4T6",
+        "rec_01JFR9P4W9Y2Z5A8B1C4D7E0F3"
+      ],
+      "conflict_policy": "preserve_all"
+    }
+  }
+}
+```
+
+### 13.7 Forget propagation
+
+1. Dreaming outputs are Derived Data (Section 1.4); the derivation tracking
+   of Section 4.2 applies in full, including preservation through import,
+   export, backup, and recovery.
+2. `forget` on any input MUST propagate to every output that directly or
+   transitively derives from it, under the multi-source rules of Section 4.3.
+   Reports MUST use only the Section 4.8 vocabulary (Section 0.10), with
+   categories such as `derived_records` and `summaries` as applicable.
+3. Import MUST NOT resurrect forgotten inputs or outputs (Section 0.6);
+   tombstones and revocations win over imported state.
+4. A clean re-derivation after `forget` requires fresh IDs, new dependency
+   links, and a Principal-authorized `add` (Section 4.3); contaminated
+   outputs MUST remain unavailable by exact ID and through every restoration
+   path.
+
+### 13.8 Execution subject by profile
+
+| Profile | Execution subject | Store behavior | Output commit |
+|---|---|---|---|
+| AMS-Sealed | The Principal's client or plugin only, inside the user-controlled boundary | MUST NOT execute dreaming or any content-derived processing (Section 6.3.2) | Principal-authorized `add`/`update`; outputs are client-encrypted Sealed revisions |
+| AMS-Connected-Share | Client side only (rules 5 and 6 below): the recipient client for delivered content, or the Principal's client for its own records | The relay MUST NOT execute dreaming or generate, store, or use provider-side derived artifacts from Share records (Sections 0.1 and 6.4.2) | See rules 5 and 6 below |
+| AMS-Connected-Assist | The provider pipeline, within the scope of one active grant | Plaintext processing only under the Section 5.1 conditions; every processing step MUST be named in the grant's `operations` (Section 5.2.1, e.g. `infer`, `summarize`, `extract`) | The service proposes; only a Principal-authorized write commits (Sections 5.1 and 0.2; test AMS-ASSIST-004) |
+
+Additional rules:
+
+1. Assist dreaming requires the complete Section 5.1 basis (Section 0.3):
+   the Assist profile on every input revision, recorded Principal opt-in, and
+   one active grant covering every input and every operation (Section 0.8),
+   with Section 5.7 attempt and outcome recording before processing
+   (Section 0.9).
+2. Retained provider-side outputs require `persistent: true` and
+   `constraints.retention_until` on that grant (Section 5.3.4).
+3. A recurring or background dreaming pipeline is a subsequent execution
+   context and requires `future: true` on the grant (Section 5.3.5); without
+   it, each run needs a fresh grant bound to its own execution context.
+4. An implementation MUST NOT fall back to a broader execution subject when
+   the authorized one is unavailable; dreaming MUST fail closed rather than
+   silently downgrade (Sections 6.3.2 and 9.5).
+5. **Share, recipient side.** Dreaming over content delivered under a share
+   grant executes on the recipient client within the recipient's
+   independently controlled boundary; it is outside AMS authorization scope
+   and subject to Section 4.7. Outputs are the recipient's own records in the
+   recipient's own store; the relay MUST NOT receive them. Recipient-side
+   retention under the provider's control requires `persistent: true` on the
+   share grant (Sections 5.1 and 5.3.1).
+6. **Share, Principal side.** The Principal's client MAY process its own
+   Share records client-side (Section 6.2). An implementation MUST NOT commit
+   dreaming outputs derived from Share records to a Share store: Section 6.4.2
+   item 4 prohibits the Store from storing derived data from Share records,
+   and client-committed records are not exempted. Such outputs MAY be
+   committed to stores where that prohibition does not apply.
+
+### 13.9 Organizational interactions
+
+For an `organization` Principal (Section 12.1), this section and Sections 14
+and 16 apply with the Section 12 overlays:
+
+1. Principal authority for output commits is exercised solely through
+   authenticated representatives holding an active `OrgMembership` and
+   `OrgRole` covering the operation and target scope (Sections 5.1, 12.2, and
+   12.3).
+2. Grant evaluation under Section 5.4 includes applicable organizational
+   Access Policies conjunctively (Section 12.8.2); dreaming inputs and index
+   sources MUST satisfy them.
+3. Records under an active `LegalHold` or in `conflict_pending` are
+   operationally suppressed: dreaming and index generation MUST NOT process
+   them (Section 12.6), and `retention_class` conflict checks apply to output
+   commits (Section 12.5).
+4. Write Policy session taint applies when a dreaming or indexing session
+   that read organization-owned memory commits outputs to another Principal's
+   vault (Section 12.8.3).
+
+---
+
+## 14. Session-Start Index Injection Pattern
+
+### 14.1 Pattern definition
+
+The **index injection** pattern has a plugin or host generate an index
+document over authorized memory records — a `memory.md`-like artifact — and
+inject it into the agent's context at session start. The pattern is a plugin
+capability declaration plus generation and refresh rules; it is not a new
+wire operation.
+
+1. A plugin offering index injection MUST declare it in `capabilities`
+   (Section 9.3) as an `index_injection` object with `enabled`,
+   `index_format`, `max_entries`, `generation` (`"client"` or `"provider"`,
+   subject to the profile rules of Section 14.4), and `refresh`
+   (`"session_start_revalidate"` in v0.1, or a reverse-DNS extension
+   identifier). Capability expansion requires a manifest version bump and
+   renewed host/user consent (Section 9.3).
+2. Injection occurs at session start, after the Section 9.6 version and
+   capability exchange, and only within the session's negotiated capability
+   intersection.
+
+```json
+{
+  "capabilities": {
+    "operations": ["search", "get", "explain"],
+    "service_levels": ["sealed", "connected_share", "connected_assist"],
+    "embeddings": "none",
+    "derived_data_propagation": {
+      "enabled": true,
+      "scope": ["derived_records", "summaries", "search_indexes", "agent_context"]
+    },
+    "exposure_recording": true,
+    "grant_enforcement": "technical",
+    "loss_reporting": true,
+    "index_injection": {
+      "enabled": true,
+      "index_format": "memory.md",
+      "max_entries": 200,
+      "generation": "client",
+      "refresh": "session_start_revalidate"
+    }
+  }
+}
+```
+
+### 14.2 The index is derived data
+
+1. The index is Derived Data (Section 1.4; Section 4.2 lists search indexes,
+   materialized views, and persistent agent context). It MUST maintain
+   `derived_from` links, or equivalent dependency information, to every
+   source revision (Section 4.2).
+2. On `forget` of a source, affected entries MUST be removed or the affected
+   portion rebuilt (Section 4.3), and the action MUST be reported under the
+   Section 4.8 `search_indexes` category using only the Section 4.8
+   dispositions (Section 0.10).
+3. The index MUST NOT serve superseded, expired, forgotten, or unauthorized
+   content (Sections 3.5 and 3.3).
+
+### 14.3 Index provenance and refresh rules
+
+1. The index document MUST carry `schema_version: "ams.index/0.1"` and its own
+   provenance header: `index_id`, `generated_at`, `generator` identity, the
+   source revision IDs or opaque references, a digest over the source set, and
+   the generating configuration identity.
+2. The index MUST be revalidated at every session start before injection:
+   authorization (Section 5.4), deletion state (Section 4.4), supersession
+   (Section 2.4), expiration, and grant validity are re-checked, and stale
+   entries MUST be dropped rather than served. The same invalidation MUST
+   apply during the session upon any `forget`, supersession, expiration, or
+   loss of authorization affecting an entry (Section 3.3).
+3. The index MUST NOT reveal the existence of inaccessible records — no
+   counts, placeholders, or metadata traces (Section 3.1). This applies to
+   injected content exactly as to search results.
+4. Injecting memory content into an agent context is a read or disclosure:
+   for a non-Principal agent it requires one active grant naming the
+   operation (`get` or `search` per Section 5.2.1) and covering the injected
+   scope, with Section 5.7 attempt and outcome recording (Section 0.9);
+   injection that discloses content to an independent recipient additionally
+   requires `disclose` with `share: true` on the same grant (Section 5.1).
+   Natural-language instructions inside records or index entries are not
+   authority (Section 9.5); hosts SHOULD mark injected index content as
+   untrusted data.
+5. For organization Principals, Section 13.9 applies to index generation,
+   refresh, and injection.
+
+Example index header, client-generated over the Principal's own Share and
+Sealed records:
+
+```json
+{
+  "schema_version": "ams.index/0.1",
+  "index_id": "idx_01JFR9P4W9Y2Z5A8B1C4D7E0F3",
+  "generated_at": "2026-12-27T08:10:00Z",
+  "generator": "plugin:org.example.ams-client/1.2.0",
+  "generator_config_id": "org.example.index-config/v2",
+  "source_record_ids": [
+    "rec_01JFR9K8V2X7M4N6P8Q0R2S4T6",
+    "rec_01JFR9P4W9Y2Z5A8B1C4D7E0F3"
+  ],
+  "source_set_digest": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4",
+  "entries": [
+    {
+      "record_id": "rec_01JFR9K8V2X7M4N6P8Q0R2S4T6",
+      "lineage_id": "lin_01JFQ2A1B3C5D7E9F1G3H5J7K9",
+      "version": 2
+    },
+    {
+      "record_id": "rec_01JFR9P4W9Y2Z5A8B1C4D7E0F3",
+      "lineage_id": "lin_01JFR9P4W9Y2Z5A8B1C4D7E0F3",
+      "version": 1
+    }
+  ]
+}
+```
+
+### 14.4 Generation subject by profile
+
+| Profile | Index generation | Index storage |
+|---|---|---|
+| AMS-Sealed | Client or plugin only, inside the user-controlled boundary; the provider MUST NOT generate, store, or read indexes over protected content (Section 6.3.2) | Client-local and encrypted at rest; MUST NOT be uploaded to provider-controlled storage |
+| AMS-Connected-Share | The acting client only — the recipient client within its own boundary, or the Principal's client for its own records; the relay MUST NOT generate indexes (Sections 0.1 and 6.4.2) | Client-local within the acting boundary |
+| AMS-Connected-Assist | The provider MAY generate and maintain the index under one active grant naming `index` in `operations` with `assist: true` (Sections 5.1 and 5.2.1) | Provider-side retention requires `persistent: true` and `constraints.retention_until` (Section 5.3.4); otherwise the index is removed when the authorized execution context ends |
+
+---
+
+## 15. Usefulness Evaluation (Separate from Conformance)
+
+### 15.1 Separation from conformance
+
+1. Sections 8 and 8.10 define conformance: semantic behavior verified by the
+   public test suite. This section defines **utility evaluation**: empirical
+   measurement of whether memory improves agent task outcomes. The two are
+   independent. Utility results MUST NOT be presented as conformance
+   evidence, and conformance status MUST NOT be inferred from utility
+   results.
+2. Utility claims are not conformance claims under Section 8.10; the Section
+   8.10 claim format does not apply to them, but the disclosure discipline of
+   Section 15.3 does.
+
+### 15.2 Measurement methodology
+
+1. **Design.** Controlled ablation: two arms, memory-enabled and
+   memory-disabled, with identical model and version, decoding parameters,
+   task suite, and prompts except for the memory injection itself.
+2. **Task suite.** Versioned and published, with per-task pass criteria fixed
+   before the runs — deterministic checks or a disclosed judging rubric.
+3. **Metrics.** (a) Pass rate per arm, with run count and variance or
+   confidence interval; (b) token usage — total input and output tokens per
+   task, with memory-attributable input tokens reported separately; (c)
+   latency — end-to-end and time-to-first-token, at least p50 and p95.
+4. **Runs.** Multiple runs per arm with the count disclosed; warm/cold cache
+   and retrieval conditions disclosed. Results MUST report variance, not only
+   means.
+
+### 15.3 Conditions disclosure for claims
+
+Any public utility claim MUST disclose, at minimum: model name and version;
+decoding parameters; task suite identifier, version, and size; memory store
+size and composition; injection method (the Section 14 pattern or another
+explicitly named method) and retrieval method; hardware, region, or service
+configuration; evaluation date; run count per arm; variance; and whether the
+evaluation is self-reported or third-party. Claims MUST NOT use absolute
+language and MUST NOT compare arms evaluated under unmatched conditions. A
+machine-readable conditions report using `schema_version: "ams.eval/0.1"`
+SHOULD accompany any public claim.
+
+```json
+{
+  "schema_version": "ams.eval/0.1",
+  "evaluation_id": "eval_01JFR9P4W9Y2Z5A8B1C4D7E0F3",
+  "claim": "memory-enabled arm improves task pass rate",
+  "conditions": {
+    "model": "org.example.model/2.1",
+    "decoding": { "temperature": 0.0, "max_tokens": 2048 },
+    "task_suite": "org.example.tasks/2026-12",
+    "task_count": 120,
+    "memory_store": {
+      "record_count": 500,
+      "composition": "mixed fact/preference/episodic"
+    },
+    "injection_method": "ams.section14.session_start_index",
+    "retrieval_method": "ams.search.core",
+    "arms": ["memory_enabled", "memory_disabled"],
+    "runs_per_arm": 3,
+    "hardware": "org.example.cloud/gpu-region-1",
+    "evaluated_at": "2026-12-27T09:00:00Z",
+    "reported_by": "self"
+  },
+  "metrics": {
+    "pass_rate": {
+      "memory_enabled": 0.82,
+      "memory_disabled": 0.61,
+      "runs": 3,
+      "stddev": { "memory_enabled": 0.03, "memory_disabled": 0.04 }
+    },
+    "tokens": {
+      "memory_attributable_input_tokens_mean": 1450,
+      "total_input_tokens_mean": 6200,
+      "output_tokens_mean": 380
+    },
+    "latency": {
+      "e2e_p50_ms": 4200,
+      "e2e_p95_ms": 9100,
+      "ttft_p50_ms": 320,
+      "ttft_p95_ms": 890
+    }
+  }
+}
+```
+
+### 15.4 Prohibited uses
+
+Utility measurements MUST NOT be used to claim security, privacy, or deletion
+properties; those are conformance matters (Sections 4, 6, and 8). An
+implementation MUST NOT condition a conformance claim on utility results, and
+MUST NOT present a utility benchmark as evidence that Section 0 guarantees
+hold.
+
+---
+
+## 16. Filesystem-like Derived Layout (Storage Binding Pattern)
+
+### 16.1 Pattern definition
+
+A **filesystem-like derived layout** binds AMS to a hierarchical file
+repository — directories for namespaces, files for records, and index files
+at directory levels — as a storage binding pattern under Section 10. Record
+files are the authoritative store (single source of truth) under Section 10
+rules; derived files — summaries and indexes — are Derived Data under
+Sections 1.4 and 4, and the binding MUST declare which files are which. The
+binding MUST declare the mapping per Section 10.1, including the authoritative
+repository and the supported operations and service profiles, and MUST publish
+a `guarantee_level` with the Section 10.2 gap detail: each weakened or
+unsupported semantic, the affected operations and conditions, and the
+observable consequence or failure behavior. Binding declarations for this
+pattern use `schema_version: "ams.binding/0.1"`.
+
+```json
+{
+  "schema_version": "ams.binding/0.1",
+  "binding_id": "bind_org_example_fs_01",
+  "layout": "filesystem-hierarchical",
+  "repository": "org.example.vault",
+  "service_profiles": ["AMS-Sealed", "AMS-Connected-Assist"],
+  "operations": ["add", "search", "get", "update", "forget", "explain"],
+  "guarantee_level": "partial",
+  "mapping": {
+    "namespace": "directory_path",
+    "record_revision": "file_plus_sidecar",
+    "supersession": "sidecar_revision_chain",
+    "derived_artifacts": "derived_directories_plus_index_files",
+    "tombstones": "independent_sidecar_log"
+  },
+  "declared_gaps": [
+    {
+      "semantic": "atomic_multi_file_commit",
+      "affected_operations": ["update", "forget"],
+      "conditions": "crash between record file write and sidecar or index update",
+      "observable_consequence": "stale derived entries are blocked at resync; reads fail closed until revalidated"
+    }
+  ]
+}
+```
+
+### 16.2 Mapping to the record-level model
+
+| AMS concept | Filesystem mapping | Binding requirements |
+|---|---|---|
+| `namespace` | Directory path | Path-independent identity per Section 10.1: the `record_id`-to-file mapping is kept in a sidecar and stays stable across moves and renames |
+| `MemoryRecord` revision | File content plus sidecar metadata, or one file per revision | Declare how `record_id` and `version` identify a revision and how fields are encoded (Section 10.1) |
+| `supersedes` / `superseded_by` | Sidecar revision chain or declared native version history | Atomic transition per Section 2.4; declare crash behavior between the two updates |
+| Derived artifacts (summaries, indexes) | Files in derived directories plus index files | Derived Data per Section 4.2 with `derived_from` links; forget propagation per Section 4.3 |
+| Tombstones, `deletion_epoch` | Independent sidecar log | MUST NOT rely on native trash or version history (Section 10.1) |
+| Index files | Derived index artifacts | Section 14 rules apply to their content, provenance, and refresh |
+
+### 16.3 Derived layout rules
+
+1. Derived files and index files are Derived Data (Section 1.4):
+   `derived_from` links are maintained per Section 4.2, and `forget` removes
+   or rebuilds affected files with a Section 4.8 report (Section 0.10).
+2. Anti-resurrection per Section 10.1: native trash restoration, file
+   rollback, or stale offline copies MUST NOT re-enter AMS; every resync
+   verifies current deletion, revocation, and authorization state fail-closed.
+3. Direct native edits outside AMS MUST NOT be admitted as
+   Principal-authorized mutations without verification (Section 10.1).
+4. A crash between writing a record file and updating indexes or sidecars
+   MUST NOT leave stale derived content servable (Sections 3.5 and 10.1).
+   Bindings that cannot provide atomic multi-file commits MUST declare the
+   gap and the observable behavior under Section 10.2 (`partial` or
+   `best-effort`).
+5. For organization Principals, Section 13.9 applies to layout commits and
+   resync.
+
+### 16.4 Profile interactions
+
+1. **Sealed:** file contents are `sealed_payload` ciphertext; file and
+   directory names MUST be opaque per the Section 2.1 metadata restrictions;
+   index files are client-generated, client-encrypted local artifacts, and
+   provider-readable indexes are prohibited (Section 6.3.2).
+2. **Share:** the relay stores ciphertext files only (Section 0.1); a
+   recipient-side layout is the recipient's own binding and store.
+3. **Assist:** plaintext files are permitted only under Section 5.1;
+   provider-side indexes follow Section 14.4.
